@@ -332,6 +332,24 @@ def write_templates(templates_dir: Path) -> None:
         ["BM-02", "Nhãn Tối mật (minh họa)", "TỐI MẬT", "exact", "high", 1, 0, "all", 1, "Ví dụ theo Luật Bảo vệ BMNN"],
         ["BM-03", "Nhãn Mật (minh họa)", "MẬT", "exact", "medium", 1, 0, "all", 1, "Dùng chế độ exact để giảm báo nhầm"],
         ["BM-04", "Cụm từ bí mật nhà nước (minh họa)", "bí mật nhà nước", "phrase", "low", 0, 0, "all", 1, "Kết hợp ngoại lệ bên sheet Ngoai_le"],
+        ["BM-05", "Lưu hành nội bộ", "lưu hành nội bộ", "phrase", "high", 0, 0, "all", 1, "Dấu hiệu văn bản hạn chế phổ biến"],
+        ["BM-06", "Không phổ biến", "không phổ biến", "phrase", "medium", 0, 0, "all", 1, "Dấu hiệu văn bản hạn chế công khai"],
+        ["BM-07", "Tài liệu nội bộ", "tài liệu nội bộ", "phrase", "medium", 0, 0, "all", 1, "Cần kiểm tra quyền đăng tải"],
+        ["BM-08", "Từ khóa cao điểm", "cao điểm", "phrase", "medium", 0, 0, "all", 1, "Theo dõi đợt cao điểm/kế hoạch"],
+        ["BM-09", "Từ khóa trấn áp", "trấn áp", "phrase", "medium", 0, 0, "all", 1, "Theo dõi kế hoạch/đợt trấn áp"],
+        ["BM-10", "Từ khóa phòng thủ", "phòng thủ", "phrase", "medium", 0, 0, "all", 1, "Theo dõi phương án/diễn tập phòng thủ"],
+        [
+            "BM-11",
+            "Tổ hợp văn bản/kế hoạch + từ khóa trọng tâm",
+            r"(kế hoạch|phương án|công văn|chỉ thị|điện mật).{0,60}(cao điểm|trấn áp|phòng thủ)",
+            "regex",
+            "high",
+            0,
+            0,
+            "all",
+            1,
+            "Ưu tiên cao khi xuất hiện chung trong câu/tiêu đề",
+        ],
     ]
     for row in example_keywords:
         ws_k.append(row)

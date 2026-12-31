@@ -6,11 +6,11 @@ Công cụ chạy **nội bộ trên máy tính cá nhân** (Windows / Linux, 1 
 
 ## Tính năng chính
 
-- Quét **HTML** và **file đính kèm có sẵn chữ**: `.pdf`, `.docx` (gồm header/footer/bảng), `.doc` (qua LibreOffice headless hoặc `antiword` nếu có), `.xlsx`, `.xls`, và giải nén an toàn `.zip` (chống Zip Slip / Zip Bomb, tối đa 50 MB / 30 file, bỏ qua `.zip` có mật khẩu).
+- Quét **HTML** và **file đính kèm có sẵn chữ**: `.pdf` (đọc cả metadata và phát hiện trang scan lẻ trong PDF nhiều trang), `.docx` (gồm header/footer trang đầu & chẵn, bảng lồng, **text box trôi `w:txbxContent`** và metadata), `.doc` (qua LibreOffice headless profile cô lập hoặc `antiword` nếu có), `.xlsx`, `.xls`, và giải nén an toàn `.zip` (chống Zip Slip / Zip Bomb, tối đa 50 MB / 30 file, bỏ qua `.zip` có mật khẩu).
 - Phát hiện và khử trùng các mục **cần kiểm tra thủ công** (`unparsed_items`): PDF scan ít chữ (`needs_ocr`), `.rar`, `.doc` thiếu converter, file vượt dung lượng, trang SPA render JS, lỗi HTTP/TLS.
 - Thiết kế mở sẵn giao diện `OcrProvider` trong `bmnn_scanner/extractors/base.py` để gắn OCR tiếng Việt (Tesseract/PaddleOCR) ở phiên bản sau.
-- So khớp tiếng Việt chuẩn `NFC`, tách rõ `exact` (đứng độc lập — giảm báo nhầm nhãn `"MẬT"`), `phrase`, và `regex`; hỗ trợ không phân biệt dấu (`đ`/`d`) và **ngoại lệ cục bộ ±80 ký tự**.
-- Hai chế độ quét: **định kỳ (`incremental`)** ưu tiên trang chủ/`seed_paths`/sitemap/RSS + kiểm tra lại cảnh báo đang mở (gắn cờ *"Nghi đã gỡ — chờ xác nhận"* khi trả `404`/`410` hoặc không còn khớp) và **quét sâu (`deep`)**, kèm cờ `--force-rescan`.
+- So khớp tiếng Việt chuẩn `NFC`, tách rõ `exact` (đứng độc lập — giảm báo nhầm nhãn `"MẬT"`), `phrase`, và `regex`; hỗ trợ không phân biệt dấu (`đ`/`d`) và **ngoại lệ cục bộ ±80 ký tự**. Bộ mẫu [keywords_example.xlsx](templates/keywords_example.xlsx) đi kèm các quy tắc ưu tiên cao (`TUYỆT MẬT`, `TỐI MẬT`, `MẬT`, `lưu hành nội bộ`, `cao điểm`, `trấn áp`, `phòng thủ`, và tổ hợp regex `BM-11`).
+- Hai chế độ quét: **định kỳ (`incremental`)** kiểm tra `base_url` trước rồi mới đọc `seed_paths`/sitemap/RSS, giữ dấu `/` khi server redirect (tránh vòng lặp `Too many redirects`), giới hạn tổng số request mỗi cổng, kiểm tra lại cảnh báo đang mở (gắn cờ *"Nghi đã gỡ — chờ xác nhận"* khi trả `404`/`410` hoặc sửa nội dung tại chỗ `200 OK`), và **quét sâu (`deep`)**, kèm cờ `--force-rescan`.
 - Xuất báo cáo cục bộ **Excel (`.xlsx`, 4 sheet, chống formula injection)** và **HTML offline tự chứa (chống XSS)**; tự dọn báo cáo cũ theo `report_retention_days` (mặc định `90` ngày, `0` = không xóa).
 - Tùy chọn gửi cảnh báo nhanh qua **Email SMTP / Telegram Bot** (mặc định tắt): **kèm URL gốc** (`notify_include_url = true`), **ẩn từ khóa gốc** (`notify_redact_keyword = true`), **không bao giờ** gửi trích đoạn (`snippet`) hay file báo cáo đính kèm.
 - Giao diện web cục bộ **Streamlit** (`127.0.0.1`) + **CLI** dùng chung khóa `data/.scan.lock` (tự thu hồi lock cũ/PID chết).

@@ -38,9 +38,21 @@ def extract_pdf(
                 )
         page_count = len(reader.pages)
         chunks: list[str] = []
+        meta_parts: list[str] = []
+        meta = reader.metadata
+        if meta:
+            for key in ("/Title", "/Subject", "/Keywords"):
+                val = meta.get(key)
+                if val and str(val).strip():
+                    meta_parts.append(str(val).strip())
+        scanned_pages = 0
         for page in reader.pages:
-            chunks.append(page.extract_text() or "")
-        text = "\n".join(c.strip() for c in chunks if c.strip())
+            page_txt = (page.extract_text() or "").strip()
+            if len(page_txt) < 10:
+                scanned_pages += 1
+            if page_txt:
+                chunks.append(page_txt)
+        text = "\n".join(meta_parts + chunks)
     except Exception as exc:
         return ExtractedDocument(
             text="",
@@ -51,11 +63,12 @@ def extract_pdf(
             detail=f"PDF read error: {exc}",
         )
 
-    if page_count > 0 and (len(text.strip()) / page_count) < _MIN_CHARS_PER_PAGE:
+    body_len = sum(len(c) for c in chunks)
+    if page_count > 0 and (body_len / page_count) < _MIN_CHARS_PER_PAGE:
         ocr_text = (provider.extract(content, "application/pdf") or "").strip()
         if ocr_text:
             return ExtractedDocument(
-                text=ocr_text,
+                text="\n".join(meta_parts + [ocr_text]),
                 title="",
                 source_type=source_type,
                 sub_path=sub_path,
@@ -68,7 +81,18 @@ def extract_pdf(
             sub_path=sub_path,
             needs_ocr=True,
             warning="needs_ocr",
-            detail=f"{len(text.strip())} chars across {page_count} page(s)",
+            detail=f"{body_len} chars across {page_count} page(s)",
+        )
+
+    if page_count > 0 and scanned_pages > 0:
+        return ExtractedDocument(
+            text=text,
+            title="",
+            source_type=source_type,
+            sub_path=sub_path,
+            needs_ocr=True,
+            warning="needs_ocr",
+            detail=f"{scanned_pages}/{page_count} scanned page(s) with <10 chars",
         )
 
     return ExtractedDocument(

@@ -319,15 +319,15 @@ class ScanRunner:
                     queued_assets.append((canon, parent))
 
             _enqueue_page(base_url, 0)
-            if mode == "incremental":
-                for u in discover_feed_urls(client, base_url, list(portal.get("seed_paths") or [])):
-                    _enqueue_page(u, 1)
-
+            feeds_loaded = False
             root_checked = False
             checked_urls: set[str] = set()
+            fetch_attempts = 0
+            max_fetch_attempts = max(max_pages * 3, max_pages + 5)
 
-            while queue and stats.pages_scanned < max_pages:
+            while queue and stats.pages_scanned < max_pages and fetch_attempts < max_fetch_attempts:
                 page_url, depth = queue.popleft()
+                fetch_attempts += 1
                 seen = self.db.get_seen_url(portal_id, page_url)
                 etag = "" if force_rescan else (seen["etag"] if seen else "")
                 last_mod = "" if force_rescan else (seen["last_modified"] if seen else "")
@@ -433,6 +433,10 @@ class ScanRunner:
                     portal_id, page_url, [parsed.doc], keywords, exclusions, stats,
                 )
 
+                if mode == "incremental" and not feeds_loaded and page_url == base_url:
+                    feeds_loaded = True
+                    for u in discover_feed_urls(client, base_url, list(portal.get("seed_paths") or [])):
+                        _enqueue_page(u, 1)
                 if depth < max_depth:
                     for link in parsed.page_links:
                         _enqueue_page(link, depth + 1)
@@ -560,9 +564,7 @@ class ScanRunner:
         )
         for doc in docs:
             if doc.warning:
-                if doc.warning == "needs_ocr":
-                    stats.needs_ocr_count += 1
-                self.db.record_unparsed_item(
+                inserted = self.db.record_unparsed_item(
                     {
                         "portal_id": portal_id,
                         "url": f"{url}#{doc.sub_path}" if doc.sub_path else url,
@@ -572,6 +574,8 @@ class ScanRunner:
                         "detail": doc.detail,
                     }
                 )
+                if inserted and doc.warning == "needs_ocr":
+                    stats.needs_ocr_count += 1
             if not unchanged and doc.text:
                 doc_hash = _sha256_text(doc.text)
                 self._match_and_record(

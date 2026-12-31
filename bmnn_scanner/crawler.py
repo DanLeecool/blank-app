@@ -34,7 +34,11 @@ class FetchResult:
     redirect_location: str = ""
 
 
-def canonicalize_url(raw_url: str, base_url: str | None = None) -> str | None:
+def canonicalize_url(
+    raw_url: str,
+    base_url: str | None = None,
+    preserve_trailing_slash: bool = False,
+) -> str | None:
     """Resolve, strip fragments/tracking query params, normalize host/port/slash, and sort query."""
     cleaned = (raw_url or "").strip()
     if not cleaned:
@@ -55,7 +59,7 @@ def canonicalize_url(raw_url: str, base_url: str | None = None) -> str | None:
     netloc = host if (port is None or default_port) else f"{host}:{port}"
 
     path = parts.path or "/"
-    if path != "/":
+    if path != "/" and not preserve_trailing_slash:
         path = path.rstrip("/") or "/"
 
     kept_params = [
@@ -157,10 +161,11 @@ class PortalClient:
         for _hop in range(_MAX_REDIRECTS + 1):
             result = self._fetch_single_hop(current_url, etag=etag, last_modified=last_modified)
             if result.error_reason is not None or result.not_modified:
+                result.url = canon
                 return result
             if result.status_code in {301, 302, 303, 307, 308}:
                 loc = result.redirect_location
-                next_url = canonicalize_url(loc, current_url) if loc else None
+                next_url = canonicalize_url(loc, current_url, preserve_trailing_slash=True) if loc else None
                 if not next_url:
                     return FetchResult(
                         url=canon,

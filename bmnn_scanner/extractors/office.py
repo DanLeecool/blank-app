@@ -41,6 +41,10 @@ def extract_docx(content: bytes, source_type: str = "docx", sub_path: str = "") 
     try:
         document = docx.Document(io.BytesIO(content))
         parts: list[str] = []
+        props = document.core_properties
+        for val in (props.title, props.subject, props.keywords, props.comments):
+            if val and str(val).strip():
+                parts.append(str(val).strip())
         seen_hf_ids: set[int] = set()
         for section in document.sections:
             hf_candidates = [
@@ -63,11 +67,22 @@ def extract_docx(content: bytes, source_type: str = "docx", sub_path: str = "") 
                         parts.append(p.text.strip())
                 for tbl in hf.tables:
                     parts.extend(_collect_table_lines(tbl))
+                for tb_el in hf._element.findall(".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}txbxContent"):
+                    for txt_node in tb_el.findall(".//{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t"):
+                        if txt_node.text and txt_node.text.strip():
+                            parts.append(txt_node.text.strip())
         for p in document.paragraphs:
             if p.text.strip():
                 parts.append(p.text.strip())
         for tbl in document.tables:
             parts.extend(_collect_table_lines(tbl))
+        # Floating Word text boxes / drawing shapes often hold "MẬT"/"TỐI MẬT" stamps.
+        w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        for tb_el in document.element.body.findall(f".//{w_ns}txbxContent"):
+            for p_el in tb_el.findall(f".//{w_ns}p"):
+                line = "".join(t.text or "" for t in p_el.findall(f".//{w_ns}t")).strip()
+                if line:
+                    parts.append(line)
         return ExtractedDocument(
             text="\n".join(parts),
             title="",
