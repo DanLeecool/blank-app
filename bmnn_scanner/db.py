@@ -1,0 +1,890 @@
+"""SQLite persistence layer, natural-key upserts, settings store, and scan lock."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import contextlib
+import tempfile
+import threading
+import time
+import unicodedata
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+DEFAULT_SETTINGS: dict[str, str] = {
+    "request_timeout_sec": "20",
+    "max_file_mb": "25",
+    "max_concurrent_portals": "4",
+    "max_zip_uncompressed_mb": "50",
+    "max_zip_files": "30",
+    "store_snippets": "true",
+    "report_retention_days": "90",
+    "notify_enabled": "false",
+    "notify_min_severity": "high",
+    "notify_redact_keyword": "true",
+    "notify_include_url": "true",
+    "smtp_host": "",
+    "smtp_port": "587",
+    "smtp_use_tls": "true",
+    "smtp_from": "",
+    "smtp_to": "",
+    "telegram_chat_id": "",
+}
+
+_FORBIDDEN_SETTING_KEYS = {
+    "smtp_password",
+    "telegram_bot_token",
+    "password",
+    "bot_token",
+}
+
+VALID_FINDING_STATUSES = {"new", "investigating", "false_positive", "resolved"}
+VALID_UNPARSED_STATUSES = {"new", "checked", "ignored"}
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def normalize_base_url(raw_url: str) -> str:
+    """Normalize portal base URL preserving scheme, lowercasing host, trimming trailing slash."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise ValueError("base_url must not be empty")
+    if "://" not in cleaned:
+        cleaned = f"https://{cleaned}"
+    parts = urlsplit(cleaned)
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported URL scheme: {scheme}")
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ValueError(f"Invalid base_url: {raw_url}")
+    port = parts.port
+    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    netloc = host if (port is None or default_port) else f"{host}:{port}"
+    path = parts.path.rstrip("/")
+    return urlunsplit((scheme, netloc, path, "", ""))
+
+
+def _normalize_phrase(phrase: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", phrase).strip().lower().split())
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        ERROR_ACCESS_DENIED = 5
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.GetLastError() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return True
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+class ScanAlreadyRunningError(RuntimeError):
+    """Raised when another active process holds the scan lockfile."""
+
+
+class ScanLock:
+    """Cross-platform atomic advisory lockfile with nonce ownership and stale/dead-PID recovery."""
+
+    def __init__(self, lock_path: Path, stale_seconds: int = 14400) -> None:
+        self.lock_path = Path(lock_path)
+        self.stale_seconds = stale_seconds
+        self._nonce = uuid.uuid4().hex
+        self._acquired = False
+
+    def __enter__(self) -> ScanLock:
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = f"{os.getpid()}\n{int(time.time())}\n{self._nonce}\n"
+        for _ in range(3):
+            tmp_path: Path | None = None
+            try:
+                fd, tmp_name = tempfile.mkstemp(dir=str(self.lock_path.parent), prefix=".locktmp_")
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    os.link(tmp_path, self.lock_path)
+                    self._acquired = True
+                    return self
+                except FileExistsError:
+                    if self._try_reclaim_stale():
+                        continue
+                    raise ScanAlreadyRunningError(f"Scan lock already held: {self.lock_path}")
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+        raise ScanAlreadyRunningError(f"Could not acquire scan lock: {self.lock_path}")
+
+    def _try_reclaim_stale(self) -> bool:
+        try:
+            content = self.lock_path.read_text(encoding="utf-8").splitlines()
+            pid = int(content[0].strip()) if len(content) >= 1 else -1
+            started = int(content[1].strip()) if len(content) >= 2 else 0
+        except (OSError, ValueError):
+            return False
+
+        now = int(time.time())
+        is_stale = (now - started) > self.stale_seconds
+        if is_stale or not _is_pid_alive(pid):
+            try:
+                self.lock_path.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+        return False
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._acquired:
+            try:
+                content = self.lock_path.read_text(encoding="utf-8").splitlines()
+                owner_nonce = content[2].strip() if len(content) >= 3 else ""
+                if owner_nonce == self._nonce:
+                    self.lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._acquired = False
+
+
+class Database:
+    """Thread-safe SQLite store for scanner configuration, crawl state, and triage."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self._lock = threading.RLock()
+
+    @contextlib.contextmanager
+    def _conn(self):
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init(self) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS portals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    base_url TEXT NOT NULL UNIQUE,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    scan_mode_default TEXT NOT NULL DEFAULT 'incremental',
+                    incremental_max_pages INTEGER NOT NULL DEFAULT 40,
+                    max_depth INTEGER NOT NULL DEFAULT 2,
+                    max_pages INTEGER NOT NULL DEFAULT 100,
+                    rate_limit_sec REAL NOT NULL DEFAULT 1.0,
+                    verify_tls INTEGER NOT NULL DEFAULT 1,
+                    allowed_asset_domains TEXT NOT NULL DEFAULT '[]',
+                    seed_paths TEXT NOT NULL DEFAULT '[]',
+                    last_scanned_at TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS keywords (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    rule_code TEXT NOT NULL UNIQUE,
+                    label TEXT NOT NULL,
+                    pattern TEXT NOT NULL,
+                    match_type TEXT NOT NULL DEFAULT 'phrase',
+                    severity TEXT NOT NULL DEFAULT 'medium',
+                    accent_sensitive INTEGER NOT NULL DEFAULT 1,
+                    case_sensitive INTEGER NOT NULL DEFAULT 0,
+                    target_scope TEXT NOT NULL DEFAULT 'all',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    note TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS exclusions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    phrase TEXT NOT NULL,
+                    normalized_phrase TEXT NOT NULL,
+                    applies_to_keyword_id INTEGER REFERENCES keywords(id) ON DELETE CASCADE,
+                    is_regex INTEGER NOT NULL DEFAULT 0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    note TEXT NOT NULL DEFAULT ''
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_exclusions_natural
+                    ON exclusions(normalized_phrase, COALESCE(applies_to_keyword_id, -1));
+
+                CREATE TABLE IF NOT EXISTS scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    mode TEXT NOT NULL,
+                    force_rescan INTEGER NOT NULL DEFAULT 0,
+                    triggered_by TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    portals_total INTEGER NOT NULL DEFAULT 0,
+                    pages_scanned INTEGER NOT NULL DEFAULT 0,
+                    files_scanned INTEGER NOT NULL DEFAULT 0,
+                    findings_new INTEGER NOT NULL DEFAULT 0,
+                    findings_removed_suspected INTEGER NOT NULL DEFAULT 0,
+                    needs_ocr_count INTEGER NOT NULL DEFAULT 0,
+                    errors_count INTEGER NOT NULL DEFAULT 0,
+                    report_xlsx_path TEXT,
+                    report_html_path TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS seen_urls (
+                    portal_id INTEGER NOT NULL REFERENCES portals(id) ON DELETE CASCADE,
+                    url TEXT NOT NULL,
+                    url_type TEXT NOT NULL,
+                    etag TEXT NOT NULL DEFAULT '',
+                    last_modified TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL DEFAULT '',
+                    first_seen_at TEXT NOT NULL,
+                    last_checked_at TEXT NOT NULL,
+                    last_status INTEGER NOT NULL DEFAULT 0,
+                    error_message TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (portal_id, url)
+                );
+
+                CREATE TABLE IF NOT EXISTS findings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scan_run_id INTEGER REFERENCES scan_runs(id) ON DELETE SET NULL,
+                    portal_id INTEGER NOT NULL REFERENCES portals(id) ON DELETE CASCADE,
+                    url TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    parent_page_url TEXT NOT NULL DEFAULT '',
+                    page_title TEXT NOT NULL DEFAULT '',
+                    keyword_id INTEGER NOT NULL REFERENCES keywords(id) ON DELETE CASCADE,
+                    rule_code TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    match_count INTEGER NOT NULL DEFAULT 1,
+                    snippet TEXT NOT NULL DEFAULT '',
+                    content_hash TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'new',
+                    removed_detected_at TEXT,
+                    reviewer_note TEXT NOT NULL DEFAULT '',
+                    detected_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    UNIQUE (portal_id, url, keyword_id, content_hash)
+                );
+
+                CREATE TABLE IF NOT EXISTS unparsed_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    portal_id INTEGER NOT NULL REFERENCES portals(id) ON DELETE CASCADE,
+                    url TEXT NOT NULL,
+                    parent_page_url TEXT NOT NULL DEFAULT '',
+                    source_type TEXT NOT NULL DEFAULT 'unknown',
+                    reason TEXT NOT NULL,
+                    detail TEXT NOT NULL DEFAULT '',
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'new',
+                    reviewer_note TEXT NOT NULL DEFAULT '',
+                    UNIQUE (portal_id, url, reason)
+                );
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
+            for key, value in DEFAULT_SETTINGS.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                    (key, value),
+                )
+
+    def get_settings(self) -> dict[str, str]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            merged = dict(DEFAULT_SETTINGS)
+            for row in rows:
+                merged[row["key"]] = row["value"]
+            return merged
+
+    def update_settings(self, updates: dict[str, Any]) -> None:
+        for key in updates:
+            if key.lower() in _FORBIDDEN_SETTING_KEYS or "password" in key.lower() or "token" in key.lower():
+                raise ValueError(f"Secret setting '{key}' must be stored in .env/environment, not SQLite")
+        with self._lock, self._conn() as conn:
+            for key, value in updates.items():
+                conn.execute(
+                    """
+                    INSERT INTO settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (key, str(value)),
+                )
+
+    @staticmethod
+    def _json_list(val: Any) -> str:
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+                if isinstance(parsed, list):
+                    return json.dumps([str(x).strip() for x in parsed if str(x).strip()], ensure_ascii=False)
+            except json.JSONDecodeError:
+                items = [x.strip() for x in val.replace("\n", ",").split(",") if x.strip()]
+                return json.dumps(items, ensure_ascii=False)
+        if isinstance(val, (list, tuple)):
+            return json.dumps([str(x).strip() for x in val if str(x).strip()], ensure_ascii=False)
+        return "[]"
+
+    @staticmethod
+    def _decode_portal(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["enabled"] = bool(d["enabled"])
+        d["verify_tls"] = bool(d["verify_tls"])
+        d["allowed_asset_domains"] = json.loads(d["allowed_asset_domains"] or "[]")
+        d["seed_paths"] = json.loads(d["seed_paths"] or "[]")
+        return d
+
+    def upsert_portal(self, data: dict[str, Any]) -> int:
+        base_url = normalize_base_url(str(data["base_url"]))
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            existing = conn.execute("SELECT * FROM portals WHERE base_url = ?", (base_url,)).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE portals SET
+                        name = ?,
+                        enabled = ?,
+                        scan_mode_default = ?,
+                        incremental_max_pages = ?,
+                        max_depth = ?,
+                        max_pages = ?,
+                        rate_limit_sec = ?,
+                        verify_tls = ?,
+                        allowed_asset_domains = ?,
+                        seed_paths = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(data.get("name", existing["name"])).strip(),
+                        int(bool(data.get("enabled", existing["enabled"]))),
+                        str(data.get("scan_mode_default", existing["scan_mode_default"])),
+                        int(data.get("incremental_max_pages", existing["incremental_max_pages"])),
+                        int(data.get("max_depth", existing["max_depth"])),
+                        int(data.get("max_pages", existing["max_pages"])),
+                        float(data.get("rate_limit_sec", existing["rate_limit_sec"])),
+                        int(bool(data.get("verify_tls", existing["verify_tls"]))),
+                        self._json_list(data.get("allowed_asset_domains", existing["allowed_asset_domains"])),
+                        self._json_list(data.get("seed_paths", existing["seed_paths"])),
+                        existing["id"],
+                    ),
+                )
+                return int(existing["id"])
+            cur = conn.execute(
+                """
+                INSERT INTO portals (
+                    name, base_url, enabled, scan_mode_default,
+                    incremental_max_pages, max_depth, max_pages, rate_limit_sec,
+                    verify_tls, allowed_asset_domains, seed_paths, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(data.get("name") or base_url).strip(),
+                    base_url,
+                    int(bool(data.get("enabled", True))),
+                    str(data.get("scan_mode_default", "incremental")),
+                    int(data.get("incremental_max_pages", 40)),
+                    int(data.get("max_depth", 2)),
+                    int(data.get("max_pages", 100)),
+                    float(data.get("rate_limit_sec", 1.0)),
+                    int(bool(data.get("verify_tls", True))),
+                    self._json_list(data.get("allowed_asset_domains", [])),
+                    self._json_list(data.get("seed_paths", [])),
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_portals(self, enabled_only: bool = False) -> list[dict[str, Any]]:
+        query = "SELECT * FROM portals"
+        if enabled_only:
+            query += " WHERE enabled = 1"
+        query += " ORDER BY id ASC"
+        with self._lock, self._conn() as conn:
+            return [self._decode_portal(r) for r in conn.execute(query).fetchall()]
+
+    def get_portal(self, portal_id: int) -> dict[str, Any] | None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM portals WHERE id = ?", (portal_id,)).fetchone()
+            return self._decode_portal(row) if row else None
+
+    def delete_portal(self, portal_id: int) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute("DELETE FROM portals WHERE id = ?", (portal_id,))
+
+    def mark_portal_scanned(self, portal_id: int, ts: str) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute("UPDATE portals SET last_scanned_at = ? WHERE id = ?", (ts, portal_id))
+
+    @staticmethod
+    def _decode_keyword(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["accent_sensitive"] = bool(d["accent_sensitive"])
+        d["case_sensitive"] = bool(d["case_sensitive"])
+        d["enabled"] = bool(d["enabled"])
+        return d
+
+    def upsert_keyword(self, data: dict[str, Any]) -> int:
+        rule_code = str(data["rule_code"]).strip()
+        if not rule_code:
+            raise ValueError("rule_code must not be empty")
+        match_type = str(data.get("match_type", "phrase")).strip().lower()
+        if match_type not in {"exact", "phrase", "regex"}:
+            raise ValueError(f"Invalid match_type: {match_type}")
+        severity = str(data.get("severity", "medium")).strip().lower()
+        if severity not in {"high", "medium", "low"}:
+            raise ValueError(f"Invalid severity: {severity}")
+        target_scope = str(data.get("target_scope", "all")).strip().lower()
+        if target_scope not in {"all", "html", "attachment"}:
+            raise ValueError(f"Invalid target_scope: {target_scope}")
+
+        with self._lock, self._conn() as conn:
+            existing = conn.execute("SELECT * FROM keywords WHERE rule_code = ?", (rule_code,)).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE keywords SET
+                        label = ?, pattern = ?, match_type = ?, severity = ?,
+                        accent_sensitive = ?, case_sensitive = ?, target_scope = ?,
+                        enabled = ?, note = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(data.get("label", existing["label"])).strip(),
+                        str(data.get("pattern", existing["pattern"])),
+                        match_type,
+                        severity,
+                        int(bool(data.get("accent_sensitive", existing["accent_sensitive"]))),
+                        int(bool(data.get("case_sensitive", existing["case_sensitive"]))),
+                        target_scope,
+                        int(bool(data.get("enabled", existing["enabled"]))),
+                        str(data.get("note", existing["note"])),
+                        existing["id"],
+                    ),
+                )
+                return int(existing["id"])
+            cur = conn.execute(
+                """
+                INSERT INTO keywords (
+                    rule_code, label, pattern, match_type, severity,
+                    accent_sensitive, case_sensitive, target_scope, enabled, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rule_code,
+                    str(data.get("label") or rule_code).strip(),
+                    str(data["pattern"]),
+                    match_type,
+                    severity,
+                    int(bool(data.get("accent_sensitive", True))),
+                    int(bool(data.get("case_sensitive", False))),
+                    target_scope,
+                    int(bool(data.get("enabled", True))),
+                    str(data.get("note", "")),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_keywords(self, enabled_only: bool = False) -> list[dict[str, Any]]:
+        query = "SELECT * FROM keywords"
+        if enabled_only:
+            query += " WHERE enabled = 1"
+        query += " ORDER BY id ASC"
+        with self._lock, self._conn() as conn:
+            return [self._decode_keyword(r) for r in conn.execute(query).fetchall()]
+
+    def get_keyword_by_code(self, rule_code: str) -> dict[str, Any] | None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM keywords WHERE rule_code = ?", (rule_code.strip(),)).fetchone()
+            return self._decode_keyword(row) if row else None
+
+    def delete_keyword(self, keyword_id: int) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute("DELETE FROM keywords WHERE id = ?", (keyword_id,))
+
+    @staticmethod
+    def _decode_exclusion(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["is_regex"] = bool(d["is_regex"])
+        d["enabled"] = bool(d["enabled"])
+        return d
+
+    def upsert_exclusion(self, data: dict[str, Any]) -> int:
+        phrase = str(data["phrase"]).strip()
+        if not phrase:
+            raise ValueError("exclusion phrase must not be empty")
+        norm = _normalize_phrase(phrase)
+        keyword_id = data.get("applies_to_keyword_id")
+        if keyword_id in ("", None):
+            keyword_id = None
+        else:
+            keyword_id = int(keyword_id)
+
+        with self._lock, self._conn() as conn:
+            existing = conn.execute(
+                """
+                SELECT * FROM exclusions
+                WHERE normalized_phrase = ? AND COALESCE(applies_to_keyword_id, -1) = ?
+                """,
+                (norm, keyword_id if keyword_id is not None else -1),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE exclusions SET phrase = ?, is_regex = ?, enabled = ?, note = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        phrase,
+                        int(bool(data.get("is_regex", existing["is_regex"]))),
+                        int(bool(data.get("enabled", existing["enabled"]))),
+                        str(data.get("note", existing["note"])),
+                        existing["id"],
+                    ),
+                )
+                return int(existing["id"])
+            cur = conn.execute(
+                """
+                INSERT INTO exclusions (
+                    phrase, normalized_phrase, applies_to_keyword_id, is_regex, enabled, note
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    phrase,
+                    norm,
+                    keyword_id,
+                    int(bool(data.get("is_regex", False))),
+                    int(bool(data.get("enabled", True))),
+                    str(data.get("note", "")),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_exclusions(self, enabled_only: bool = False) -> list[dict[str, Any]]:
+        query = (
+            "SELECT e.*, k.rule_code AS keyword_rule_code "
+            "FROM exclusions e LEFT JOIN keywords k ON e.applies_to_keyword_id = k.id"
+        )
+        if enabled_only:
+            query += " WHERE e.enabled = 1"
+        query += " ORDER BY e.id ASC"
+        with self._lock, self._conn() as conn:
+            return [self._decode_exclusion(r) for r in conn.execute(query).fetchall()]
+
+    def delete_exclusion(self, exclusion_id: int) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute("DELETE FROM exclusions WHERE id = ?", (exclusion_id,))
+
+    def create_scan_run(self, mode: str, force_rescan: bool, triggered_by: str, portals_total: int) -> int:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO scan_runs (started_at, mode, force_rescan, triggered_by, status, portals_total)
+                VALUES (?, ?, ?, ?, 'running', ?)
+                """,
+                (utc_now_iso(), mode, int(bool(force_rescan)), triggered_by, portals_total),
+            )
+            return int(cur.lastrowid)
+
+    def finish_scan_run(self, run_id: int, status: str, stats: dict[str, Any]) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE scan_runs SET
+                    finished_at = ?,
+                    status = ?,
+                    pages_scanned = ?,
+                    files_scanned = ?,
+                    findings_new = ?,
+                    findings_removed_suspected = ?,
+                    needs_ocr_count = ?,
+                    errors_count = ?,
+                    report_xlsx_path = ?,
+                    report_html_path = ?
+                WHERE id = ?
+                """,
+                (
+                    utc_now_iso(),
+                    status,
+                    int(stats.get("pages_scanned", 0)),
+                    int(stats.get("files_scanned", 0)),
+                    int(stats.get("findings_new", 0)),
+                    int(stats.get("findings_removed_suspected", 0)),
+                    int(stats.get("needs_ocr_count", 0)),
+                    int(stats.get("errors_count", 0)),
+                    stats.get("report_xlsx_path"),
+                    stats.get("report_html_path"),
+                    run_id,
+                ),
+            )
+
+    def update_scan_run_reports(self, run_id: int, xlsx_path: str | None, html_path: str | None) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE scan_runs SET report_xlsx_path = ?, report_html_path = ? WHERE id = ?",
+                (xlsx_path, html_path, run_id),
+            )
+
+    def list_scan_runs(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM scan_runs ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_scan_run(self, run_id: int) -> dict[str, Any] | None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM scan_runs WHERE id = ?", (run_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_seen_url(self, portal_id: int, url: str) -> dict[str, Any] | None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM seen_urls WHERE portal_id = ? AND url = ?",
+                (portal_id, url),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def upsert_seen_url(self, data: dict[str, Any]) -> None:
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO seen_urls (
+                    portal_id, url, url_type, etag, last_modified, content_hash,
+                    first_seen_at, last_checked_at, last_status, error_message
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(portal_id, url) DO UPDATE SET
+                    url_type = excluded.url_type,
+                    etag = excluded.etag,
+                    last_modified = excluded.last_modified,
+                    content_hash = excluded.content_hash,
+                    last_checked_at = excluded.last_checked_at,
+                    last_status = excluded.last_status,
+                    error_message = excluded.error_message
+                """,
+                (
+                    int(data["portal_id"]),
+                    str(data["url"]),
+                    str(data.get("url_type", "html")),
+                    str(data.get("etag", "")),
+                    str(data.get("last_modified", "")),
+                    str(data.get("content_hash", "")),
+                    now,
+                    now,
+                    int(data.get("last_status", 0)),
+                    str(data.get("error_message", "")),
+                ),
+            )
+
+    def record_finding(self, data: dict[str, Any]) -> bool:
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO findings (
+                    scan_run_id, portal_id, url, source_type, parent_page_url,
+                    page_title, keyword_id, rule_code, severity, match_count,
+                    snippet, content_hash, status, detected_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
+                """,
+                (
+                    data.get("scan_run_id"),
+                    int(data["portal_id"]),
+                    str(data["url"]),
+                    str(data["source_type"]),
+                    str(data.get("parent_page_url", "")),
+                    str(data.get("page_title", "")),
+                    int(data["keyword_id"]),
+                    str(data["rule_code"]),
+                    str(data["severity"]),
+                    int(data.get("match_count", 1)),
+                    str(data.get("snippet", "")),
+                    str(data["content_hash"]),
+                    now,
+                    now,
+                ),
+            )
+            return cur.rowcount == 1
+
+    def list_findings(self, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        filters = filters or {}
+        clauses: list[str] = []
+        params: list[Any] = []
+        if filters.get("status"):
+            clauses.append("f.status = ?")
+            params.append(filters["status"])
+        if filters.get("severity"):
+            clauses.append("f.severity = ?")
+            params.append(filters["severity"])
+        if filters.get("portal_id"):
+            clauses.append("f.portal_id = ?")
+            params.append(int(filters["portal_id"]))
+        if filters.get("scan_run_id"):
+            clauses.append("f.scan_run_id = ?")
+            params.append(int(filters["scan_run_id"]))
+        if filters.get("removed_only"):
+            clauses.append("f.removed_detected_at IS NOT NULL")
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT f.*, p.name AS portal_name, k.label AS keyword_label
+            FROM findings f
+            JOIN portals p ON f.portal_id = p.id
+            LEFT JOIN keywords k ON f.keyword_id = k.id
+            {where}
+            ORDER BY
+                CASE f.severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
+                f.id DESC
+        """
+        with self._lock, self._conn() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def list_open_findings_for_portal(self, portal_id: int) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM findings
+                WHERE portal_id = ? AND status IN ('new', 'investigating')
+                ORDER BY id ASC
+                """,
+                (portal_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_finding_triage(self, finding_id: int, status: str, reviewer_note: str) -> None:
+        if status not in VALID_FINDING_STATUSES:
+            raise ValueError(f"Invalid finding status: {status}")
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE findings SET status = ?, reviewer_note = ?, updated_at = ? WHERE id = ?",
+                (status, reviewer_note, utc_now_iso(), finding_id),
+            )
+
+    def mark_finding_removed_suspected(self, finding_id: int, ts: str | None) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE findings SET removed_detected_at = ?, updated_at = ? WHERE id = ?",
+                (ts, utc_now_iso(), finding_id),
+            )
+
+    def record_unparsed_item(self, data: dict[str, Any]) -> bool:
+        now = utc_now_iso()
+        portal_id = int(data["portal_id"])
+        url = str(data["url"])
+        reason = str(data["reason"])
+        with self._lock, self._conn() as conn:
+            existing = conn.execute(
+                "SELECT id FROM unparsed_items WHERE portal_id = ? AND url = ? AND reason = ?",
+                (portal_id, url, reason),
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE unparsed_items SET
+                        parent_page_url = ?,
+                        source_type = ?,
+                        detail = ?,
+                        last_seen_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(data.get("parent_page_url", "")),
+                        str(data.get("source_type", "unknown")),
+                        str(data.get("detail", "")),
+                        now,
+                        existing["id"],
+                    ),
+                )
+                return False
+            conn.execute(
+                """
+                INSERT INTO unparsed_items (
+                    portal_id, url, parent_page_url, source_type, reason, detail,
+                    first_seen_at, last_seen_at, status, reviewer_note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', '')
+                """,
+                (
+                    portal_id,
+                    url,
+                    str(data.get("parent_page_url", "")),
+                    str(data.get("source_type", "unknown")),
+                    reason,
+                    str(data.get("detail", "")),
+                    now,
+                    now,
+                ),
+            )
+            return True
+
+    def list_unparsed_items(
+        self,
+        status: str | None = None,
+        portal_id: int | None = None,
+        reason: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("u.status = ?")
+            params.append(status)
+        if portal_id:
+            clauses.append("u.portal_id = ?")
+            params.append(int(portal_id))
+        if reason:
+            clauses.append("u.reason = ?")
+            params.append(reason)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT u.*, p.name AS portal_name
+            FROM unparsed_items u
+            JOIN portals p ON u.portal_id = p.id
+            {where}
+            ORDER BY u.id DESC
+        """
+        with self._lock, self._conn() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def update_unparsed_status(self, item_id: int, status: str, reviewer_note: str) -> None:
+        if status not in VALID_UNPARSED_STATUSES:
+            raise ValueError(f"Invalid unparsed status: {status}")
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE unparsed_items SET status = ?, reviewer_note = ? WHERE id = ?",
+                (status, reviewer_note, item_id),
+            )
