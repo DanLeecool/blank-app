@@ -24,8 +24,10 @@ def extract_pdf(
         reader = PdfReader(io.BytesIO(content))
         if reader.is_encrypted:
             try:
-                reader.decrypt("")
+                res = reader.decrypt("")
             except Exception:
+                res = 0
+            if res == 0:
                 return ExtractedDocument(
                     text="",
                     title="",

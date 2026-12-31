@@ -17,13 +17,20 @@ _SPA_MARKERS = ('id="root"', "id='root'", 'id="app"', "id='app'", "__NEXT_DATA__
 
 def _decode_html(content: bytes, content_type: str) -> str:
     candidates: list[str] = []
+    deferred: list[str] = []
     hm = _CHARSET_HEADER_RE.search(content_type or "")
     if hm:
-        candidates.append(hm.group(1).strip())
+        h_enc = hm.group(1).strip()
+        if h_enc.lower() in {"iso-8859-1", "latin-1", "latin1", "iso8859-1"}:
+            deferred.append(h_enc)
+        else:
+            candidates.append(h_enc)
     mm = _META_CHARSET_RE.search(content[:4096])
     if mm:
         candidates.append(mm.group(1).decode("ascii", errors="ignore").strip())
-    candidates.extend(["utf-8", "windows-1258", "cp1258", "latin-1"])
+    candidates.extend(["utf-8", "windows-1258", "cp1258"])
+    candidates.extend(deferred)
+    candidates.append("latin-1")
 
     seen: set[str] = set()
     for enc in candidates:

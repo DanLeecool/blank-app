@@ -156,11 +156,11 @@ def _render_findings(db: Database, paths) -> None:
             f"{item['portal_name']} — {item['rule_code']} ({item['source_type']}, {item['match_count']} lần){rem_tag}"
         )
         with st.expander(header):
-            st.markdown(f"**URL:** {item['url']}")
+            st.text(f"URL: {item['url']}")
             if item.get("parent_page_url"):
-                st.markdown(f"**Trang chứa file:** {item['parent_page_url']}")
+                st.text(f"Trang chứa file: {item['parent_page_url']}")
             if item.get("page_title"):
-                st.markdown(f"**Tiêu đề:** {item['page_title']}")
+                st.text(f"Tiêu đề: {item['page_title']}")
             if item.get("snippet"):
                 st.code(item["snippet"], language=None)
             c_st, c_note = st.columns([1, 2])

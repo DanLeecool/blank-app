@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import posixpath
 import zipfile
+import zlib
 from typing import Callable
 
 from bmnn_scanner.extractors.base import ExtractedDocument, OcrProvider
@@ -69,7 +70,6 @@ def extract_zip(
 
                 lower_name = info.filename.lower()
                 if lower_name.endswith(".zip"):
-                    # Do not recurse into nested archives (depth limit = 1).
                     continue
                 if lower_name.endswith(".rar"):
                     docs.append(
@@ -88,7 +88,6 @@ def extract_zip(
                 if ext not in _SUPPORTED_INNER_EXTS:
                     continue
 
-                # Stream-read and count actual uncompressed bytes to defeat spoofed ZipInfo headers.
                 chunks: list[bytes] = []
                 try:
                     with zf.open(info, "r") as stream:
@@ -110,8 +109,8 @@ def extract_zip(
                                 )
                                 return docs
                             chunks.append(chunk)
-                except RuntimeError as exc:
-                    if "password" in str(exc).lower() or "encrypted" in str(exc).lower():
+                except (RuntimeError, zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, OSError) as exc:
+                    if isinstance(exc, RuntimeError) and ("password" in str(exc).lower() or "encrypted" in str(exc).lower()):
                         docs.append(
                             ExtractedDocument(
                                 text="",
@@ -130,7 +129,7 @@ def extract_zip(
                             source_type="zip",
                             sub_path=info.filename,
                             warning="parse_error",
-                            detail=str(exc),
+                            detail=f"ZIP member error ({info.filename}): {exc}",
                         )
                     )
                     continue
@@ -150,7 +149,7 @@ def extract_zip(
                     inner_doc.source_type = f"zip:{inner_doc.source_type}"
                     inner_doc.sub_path = info.filename
                     docs.append(inner_doc)
-    except zipfile.BadZipFile as exc:
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, OSError, Exception) as exc:
         return [
             ExtractedDocument(
                 text="",

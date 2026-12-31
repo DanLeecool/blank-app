@@ -6,7 +6,8 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-_EXACT_DELIMS = set("|:\n\r\t[](){};\"'«»<>/\\")
+_EXACT_DELIMS = set("|:\n\r\t[](){};\"'«»<>/\\-–—\ufeff")
+_EXACT_WS = {" ", "\xa0", "\u200b"}
 _EXCLUSION_WINDOW = 80
 _SNIPPET_RADIUS = 60
 
@@ -110,26 +111,24 @@ def _is_exact_standalone(text: str, start: int, end: int) -> bool:
     if not _has_phrase_boundaries(text, start, end):
         return False
 
-    # Check left side skipping spaces (2+ spaces also acts as column/label boundary).
     i = start - 1
     spaces_left = 0
-    while i >= 0 and text[i] == " ":
+    while i >= 0 and text[i] in _EXACT_WS:
         spaces_left += 1
         i -= 1
     if i >= 0 and spaces_left < 2 and text[i] not in _EXACT_DELIMS:
+        # Allow single NBSP flanking a standalone token if bounded by delimiters/start/end or >=1 NBSP.
         return False
 
-    # Check right side skipping spaces (allow trailing sentence punctuation only if not followed by word).
     j = end
     spaces_right = 0
-    while j < len(text) and text[j] == " ":
+    while j < len(text) and text[j] in _EXACT_WS:
         spaces_right += 1
         j += 1
     if j < len(text) and spaces_right < 2 and text[j] not in _EXACT_DELIMS:
-        # Allow standalone token immediately before period/comma/exclamation at end of label/line.
         if text[j] in ".,!":
             k = j + 1
-            while k < len(text) and text[k] == " ":
+            while k < len(text) and text[k] in _EXACT_WS:
                 k += 1
             if k < len(text) and text[k] not in "\n\r|":
                 return False
@@ -153,6 +152,7 @@ def _build_snippet(nfc_text: str, start: int, end: int) -> str:
 def _compile_exclusions(
     exclusions: list[ExclusionRule],
     keyword_id: int,
+    fold_accent: bool = False,
 ) -> list[re.Pattern[str]]:
     compiled: list[re.Pattern[str]] = []
     for excl in exclusions:
@@ -167,14 +167,15 @@ def _compile_exclusions(
             if excl.is_regex:
                 compiled.append(re.compile(phrase_nfc, re.IGNORECASE))
             else:
-                compiled.append(re.compile(re.escape(phrase_nfc), re.IGNORECASE))
+                target = fold_vietnamese(phrase_nfc)[0] if fold_accent else phrase_nfc
+                compiled.append(re.compile(re.escape(target), re.IGNORECASE))
         except re.error:
             continue
     return compiled
 
 
 def _is_excluded_at(
-    nfc_text: str,
+    text: str,
     match_start: int,
     match_end: int,
     compiled_exclusions: list[re.Pattern[str]],
@@ -182,13 +183,12 @@ def _is_excluded_at(
     if not compiled_exclusions:
         return False
     win_start = max(0, match_start - _EXCLUSION_WINDOW)
-    win_end = min(len(nfc_text), match_end + _EXCLUSION_WINDOW)
-    window = nfc_text[win_start:win_end]
+    win_end = min(len(text), match_end + _EXCLUSION_WINDOW)
+    window = text[win_start:win_end]
     rel_start = match_start - win_start
     rel_end = match_end - win_start
     for pat in compiled_exclusions:
         for em in pat.finditer(window):
-            # Only suppress this occurrence if the matched span overlaps or sits inside the exclusion phrase.
             if em.start() <= rel_start and rel_end <= em.end():
                 return True
             if not (em.end() <= rel_start or em.start() >= rel_end):
@@ -240,7 +240,12 @@ def match_document(
         except re.error:
             continue
 
-        excl_patterns = _compile_exclusions(exclusions, rule.id)
+        excl_patterns = _compile_exclusions(exclusions, rule.id, fold_accent=False)
+        folded_excl_patterns = (
+            _compile_exclusions(exclusions, rule.id, fold_accent=True)
+            if not rule.accent_sensitive
+            else []
+        )
         count = 0
         first_span: tuple[int, int] | None = None
 
@@ -261,6 +266,8 @@ def match_document(
                 orig_start, orig_end = h_start, h_end
 
             if _is_excluded_at(nfc_text, orig_start, orig_end, excl_patterns):
+                continue
+            if folded_excl_patterns and _is_excluded_at(haystack, h_start, h_end, folded_excl_patterns):
                 continue
 
             count += 1

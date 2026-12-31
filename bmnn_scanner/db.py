@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import contextlib
+import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -80,11 +83,18 @@ def _is_pid_alive(pid: int) -> bool:
         import ctypes
 
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        ERROR_ACCESS_DENIED = 5
+        STILL_ACTIVE = 259
         handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
         if not handle:
-            return False
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
+            return ctypes.GetLastError() == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return True
+            return exit_code.value == STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -99,26 +109,37 @@ class ScanAlreadyRunningError(RuntimeError):
 
 
 class ScanLock:
-    """Cross-platform advisory lockfile with stale-age and dead-PID recovery."""
+    """Cross-platform atomic advisory lockfile with nonce ownership and stale/dead-PID recovery."""
 
-    def __init__(self, lock_path: Path, stale_seconds: int = 7200) -> None:
+    def __init__(self, lock_path: Path, stale_seconds: int = 14400) -> None:
         self.lock_path = Path(lock_path)
         self.stale_seconds = stale_seconds
+        self._nonce = uuid.uuid4().hex
         self._acquired = False
 
     def __enter__(self) -> ScanLock:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
+        payload = f"{os.getpid()}\n{int(time.time())}\n{self._nonce}\n"
+        for _ in range(3):
+            tmp_path: Path | None = None
             try:
-                fd = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                fd, tmp_name = tempfile.mkstemp(dir=str(self.lock_path.parent), prefix=".locktmp_")
+                tmp_path = Path(tmp_name)
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                    handle.write(f"{os.getpid()}\n{int(time.time())}\n")
-                self._acquired = True
-                return self
-            except FileExistsError:
-                if self._try_reclaim_stale():
-                    continue
-                raise ScanAlreadyRunningError(f"Scan lock already held: {self.lock_path}")
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                try:
+                    os.link(tmp_path, self.lock_path)
+                    self._acquired = True
+                    return self
+                except FileExistsError:
+                    if self._try_reclaim_stale():
+                        continue
+                    raise ScanAlreadyRunningError(f"Scan lock already held: {self.lock_path}")
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
         raise ScanAlreadyRunningError(f"Could not acquire scan lock: {self.lock_path}")
 
     def _try_reclaim_stale(self) -> bool:
@@ -127,7 +148,7 @@ class ScanLock:
             pid = int(content[0].strip()) if len(content) >= 1 else -1
             started = int(content[1].strip()) if len(content) >= 2 else 0
         except (OSError, ValueError):
-            pid, started = -1, 0
+            return False
 
         now = int(time.time())
         is_stale = (now - started) > self.stale_seconds
@@ -142,7 +163,10 @@ class ScanLock:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._acquired:
             try:
-                self.lock_path.unlink(missing_ok=True)
+                content = self.lock_path.read_text(encoding="utf-8").splitlines()
+                owner_nonce = content[2].strip() if len(content) >= 3 else ""
+                if owner_nonce == self._nonce:
+                    self.lock_path.unlink(missing_ok=True)
             except OSError:
                 pass
             self._acquired = False
@@ -155,16 +179,24 @@ class Database:
         self.db_path = Path(db_path)
         self._lock = threading.RLock()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _conn(self):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=30.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA foreign_keys=ON")
-        return conn
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
     def init(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS portals (
@@ -202,7 +234,7 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     phrase TEXT NOT NULL,
                     normalized_phrase TEXT NOT NULL,
-                    applies_to_keyword_id INTEGER REFERENCES keywords(id) ON DELETE SET NULL,
+                    applies_to_keyword_id INTEGER REFERENCES keywords(id) ON DELETE CASCADE,
                     is_regex INTEGER NOT NULL DEFAULT 0,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     note TEXT NOT NULL DEFAULT ''
@@ -293,7 +325,7 @@ class Database:
                 )
 
     def get_settings(self) -> dict[str, str]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
             merged = dict(DEFAULT_SETTINGS)
             for row in rows:
@@ -304,7 +336,7 @@ class Database:
         for key in updates:
             if key.lower() in _FORBIDDEN_SETTING_KEYS or "password" in key.lower() or "token" in key.lower():
                 raise ValueError(f"Secret setting '{key}' must be stored in .env/environment, not SQLite")
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             for key, value in updates.items():
                 conn.execute(
                     """
@@ -340,7 +372,7 @@ class Database:
     def upsert_portal(self, data: dict[str, Any]) -> int:
         base_url = normalize_base_url(str(data["base_url"]))
         now = utc_now_iso()
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             existing = conn.execute("SELECT * FROM portals WHERE base_url = ?", (base_url,)).fetchone()
             if existing:
                 conn.execute(
@@ -403,20 +435,20 @@ class Database:
         if enabled_only:
             query += " WHERE enabled = 1"
         query += " ORDER BY id ASC"
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             return [self._decode_portal(r) for r in conn.execute(query).fetchall()]
 
     def get_portal(self, portal_id: int) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             row = conn.execute("SELECT * FROM portals WHERE id = ?", (portal_id,)).fetchone()
             return self._decode_portal(row) if row else None
 
     def delete_portal(self, portal_id: int) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             conn.execute("DELETE FROM portals WHERE id = ?", (portal_id,))
 
     def mark_portal_scanned(self, portal_id: int, ts: str) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             conn.execute("UPDATE portals SET last_scanned_at = ? WHERE id = ?", (ts, portal_id))
 
     @staticmethod
@@ -441,7 +473,7 @@ class Database:
         if target_scope not in {"all", "html", "attachment"}:
             raise ValueError(f"Invalid target_scope: {target_scope}")
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             existing = conn.execute("SELECT * FROM keywords WHERE rule_code = ?", (rule_code,)).fetchone()
             if existing:
                 conn.execute(
@@ -493,16 +525,16 @@ class Database:
         if enabled_only:
             query += " WHERE enabled = 1"
         query += " ORDER BY id ASC"
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             return [self._decode_keyword(r) for r in conn.execute(query).fetchall()]
 
     def get_keyword_by_code(self, rule_code: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             row = conn.execute("SELECT * FROM keywords WHERE rule_code = ?", (rule_code.strip(),)).fetchone()
             return self._decode_keyword(row) if row else None
 
     def delete_keyword(self, keyword_id: int) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             conn.execute("DELETE FROM keywords WHERE id = ?", (keyword_id,))
 
     @staticmethod
@@ -523,7 +555,7 @@ class Database:
         else:
             keyword_id = int(keyword_id)
 
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             existing = conn.execute(
                 """
                 SELECT * FROM exclusions
@@ -571,15 +603,15 @@ class Database:
         if enabled_only:
             query += " WHERE e.enabled = 1"
         query += " ORDER BY e.id ASC"
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             return [self._decode_exclusion(r) for r in conn.execute(query).fetchall()]
 
     def delete_exclusion(self, exclusion_id: int) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             conn.execute("DELETE FROM exclusions WHERE id = ?", (exclusion_id,))
 
     def create_scan_run(self, mode: str, force_rescan: bool, triggered_by: str, portals_total: int) -> int:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO scan_runs (started_at, mode, force_rescan, triggered_by, status, portals_total)
@@ -590,7 +622,7 @@ class Database:
             return int(cur.lastrowid)
 
     def finish_scan_run(self, run_id: int, status: str, stats: dict[str, Any]) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             conn.execute(
                 """
                 UPDATE scan_runs SET
@@ -622,26 +654,26 @@ class Database:
             )
 
     def update_scan_run_reports(self, run_id: int, xlsx_path: str | None, html_path: str | None) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             conn.execute(
                 "UPDATE scan_runs SET report_xlsx_path = ?, report_html_path = ? WHERE id = ?",
                 (xlsx_path, html_path, run_id),
             )
 
     def list_scan_runs(self, limit: int = 50) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             rows = conn.execute(
                 "SELECT * FROM scan_runs ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
             return [dict(r) for r in rows]
 
     def get_scan_run(self, run_id: int) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             row = conn.execute("SELECT * FROM scan_runs WHERE id = ?", (run_id,)).fetchone()
             return dict(row) if row else None
 
     def get_seen_url(self, portal_id: int, url: str) -> dict[str, Any] | None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             row = conn.execute(
                 "SELECT * FROM seen_urls WHERE portal_id = ? AND url = ?",
                 (portal_id, url),
@@ -650,7 +682,7 @@ class Database:
 
     def upsert_seen_url(self, data: dict[str, Any]) -> None:
         now = utc_now_iso()
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             conn.execute(
                 """
                 INSERT INTO seen_urls (
@@ -682,7 +714,7 @@ class Database:
 
     def record_finding(self, data: dict[str, Any]) -> bool:
         now = utc_now_iso()
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO findings (
@@ -740,11 +772,11 @@ class Database:
                 CASE f.severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END,
                 f.id DESC
         """
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     def list_open_findings_for_portal(self, portal_id: int) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM findings
@@ -758,14 +790,14 @@ class Database:
     def update_finding_triage(self, finding_id: int, status: str, reviewer_note: str) -> None:
         if status not in VALID_FINDING_STATUSES:
             raise ValueError(f"Invalid finding status: {status}")
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             conn.execute(
                 "UPDATE findings SET status = ?, reviewer_note = ?, updated_at = ? WHERE id = ?",
                 (status, reviewer_note, utc_now_iso(), finding_id),
             )
 
     def mark_finding_removed_suspected(self, finding_id: int, ts: str | None) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             conn.execute(
                 "UPDATE findings SET removed_detected_at = ?, updated_at = ? WHERE id = ?",
                 (ts, utc_now_iso(), finding_id),
@@ -776,7 +808,7 @@ class Database:
         portal_id = int(data["portal_id"])
         url = str(data["url"])
         reason = str(data["reason"])
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             existing = conn.execute(
                 "SELECT id FROM unparsed_items WHERE portal_id = ? AND url = ? AND reason = ?",
                 (portal_id, url, reason),
@@ -845,13 +877,13 @@ class Database:
             {where}
             ORDER BY u.id DESC
         """
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     def update_unparsed_status(self, item_id: int, status: str, reviewer_note: str) -> None:
         if status not in VALID_UNPARSED_STATUSES:
             raise ValueError(f"Invalid unparsed status: {status}")
-        with self._lock, self._connect() as conn:
+        with self._lock, self._conn() as conn:
             conn.execute(
                 "UPDATE unparsed_items SET status = ?, reviewer_note = ? WHERE id = ?",
                 (status, reviewer_note, item_id),

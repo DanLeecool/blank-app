@@ -277,8 +277,10 @@ def import_keywords_excel(db: Database, path: Path) -> dict[str, int]:
                     kw_id = None
                     if rule_code:
                         kw = db.get_keyword_by_code(rule_code)
-                        if kw:
-                            kw_id = kw["id"]
+                        if not kw:
+                            stats["skipped"] += 1
+                            continue
+                        kw_id = kw["id"]
                     db.upsert_exclusion(
                         {
                             "phrase": phrase,

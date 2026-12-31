@@ -98,27 +98,44 @@ def _send_telegram(body: str, settings: dict[str, str], secrets: EnvSecrets) -> 
     token = secrets.telegram_bot_token.strip()
     if not (chat_id and token):
         return
+    text = body
+    if len(text) > 4096:
+        suffix = "\n...(rút gọn do giới hạn 4096 ký tự của Telegram)"
+        text = text[: 4096 - len(suffix)] + suffix
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    resp = httpx.post(
-        url,
-        json={"chat_id": chat_id, "text": body, "disable_web_page_preview": True},
-        timeout=15,
-    )
-    resp.raise_for_status()
+    try:
+        resp = httpx.post(
+            url,
+            json={"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
+            timeout=15,
+        )
+        resp.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(f"Telegram HTTP {exc.response.status_code} (api.telegram.org/bot***/sendMessage)") from None
+    except httpx.HTTPError as exc:
+        scrubbed = str(exc).replace(token, "***")
+        raise RuntimeError(f"Telegram request failed: {scrubbed}") from None
 
 
 def _deliver(subject: str, body: str, settings: dict[str, str], secrets: EnvSecrets) -> list[str]:
     errors: list[str] = []
-    if settings.get("smtp_host", "").strip() and settings.get("smtp_to", "").strip():
-        try:
-            _send_smtp(subject, body, settings, secrets)
-        except Exception as exc:
-            errors.append(f"SMTP error: {exc}")
+    smtp_host = settings.get("smtp_host", "").strip()
+    smtp_to = settings.get("smtp_to", "").strip()
+    smtp_from = settings.get("smtp_from", "").strip()
+    if smtp_host and smtp_to:
+        if not smtp_from:
+            errors.append("SMTP config error: smtp_from is required when smtp_host and smtp_to are set")
+        else:
+            try:
+                _send_smtp(subject, body, settings, secrets)
+            except Exception as exc:
+                errors.append(f"SMTP error: {exc}")
     if settings.get("telegram_chat_id", "").strip() and secrets.telegram_bot_token.strip():
         try:
             _send_telegram(body, settings, secrets)
         except Exception as exc:
-            errors.append(f"Telegram error: {exc}")
+            msg = str(exc).replace(secrets.telegram_bot_token.strip(), "***")
+            errors.append(f"Telegram error: {msg}" if not msg.startswith("Telegram ") else msg)
     return errors
 
 

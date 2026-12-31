@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import sys
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -145,91 +146,122 @@ class ScanRunner:
             portal_failures = 0
             done = 0
 
-            if portals:
-                with ThreadPoolExecutor(max_workers=min(max_workers, len(portals))) as pool:
-                    futures = {
-                        pool.submit(
-                            self._scan_portal,
-                            run_id,
-                            portal,
-                            mode,
-                            force_rescan,
-                            keywords,
-                            exclusions,
-                            settings,
-                        ): portal
-                        for portal in portals
-                    }
-                    for fut in as_completed(futures):
-                        portal = futures[fut]
-                        done += 1
-                        try:
-                            st = fut.result()
-                            total_stats.pages_scanned += st.pages_scanned
-                            total_stats.files_scanned += st.files_scanned
-                            total_stats.findings_new += st.findings_new
-                            total_stats.findings_removed_suspected += st.findings_removed_suspected
-                            total_stats.needs_ocr_count += st.needs_ocr_count
-                            total_stats.errors_count += st.errors_count
-                            if st.root_failed:
+            try:
+                if portals:
+                    with ThreadPoolExecutor(max_workers=min(max_workers, len(portals))) as pool:
+                        futures = {
+                            pool.submit(
+                                self._scan_portal,
+                                run_id,
+                                portal,
+                                mode,
+                                force_rescan,
+                                keywords,
+                                exclusions,
+                                settings,
+                            ): portal
+                            for portal in portals
+                        }
+                        for fut in as_completed(futures):
+                            portal = futures[fut]
+                            done += 1
+                            try:
+                                st = fut.result()
+                                total_stats.pages_scanned += st.pages_scanned
+                                total_stats.files_scanned += st.files_scanned
+                                total_stats.findings_new += st.findings_new
+                                total_stats.findings_removed_suspected += st.findings_removed_suspected
+                                total_stats.needs_ocr_count += st.needs_ocr_count
+                                total_stats.errors_count += st.errors_count
+                                if st.root_failed:
+                                    portal_failures += 1
+                                msg = f"Xong {portal['name']}: +{st.findings_new} cảnh báo mới"
+                            except Exception as exc:
                                 portal_failures += 1
-                            msg = f"Xong {portal['name']}: +{st.findings_new} cảnh báo mới"
-                        except Exception as exc:
-                            portal_failures += 1
-                            total_stats.errors_count += 1
-                            msg = f"Lỗi {portal['name']}: {exc}"
+                                total_stats.errors_count += 1
+                                msg = f"Lỗi {portal['name']}: {exc}"
 
+                            if progress_cb:
+                                progress_cb(
+                                    ProgressEvent(
+                                        portal_name=str(portal["name"]),
+                                        done_portals=done,
+                                        total_portals=len(portals),
+                                        pages_scanned=total_stats.pages_scanned,
+                                        files_scanned=total_stats.files_scanned,
+                                        findings_new=total_stats.findings_new,
+                                        message=msg,
+                                    )
+                                )
+
+                if not portals:
+                    status = "completed"
+                elif portal_failures == len(portals):
+                    status = "failed"
+                elif portal_failures > 0:
+                    status = "partial"
+                else:
+                    status = "completed"
+
+                final_stats: dict[str, Any] = {
+                    "pages_scanned": total_stats.pages_scanned,
+                    "files_scanned": total_stats.files_scanned,
+                    "findings_new": total_stats.findings_new,
+                    "findings_removed_suspected": total_stats.findings_removed_suspected,
+                    "needs_ocr_count": total_stats.needs_ocr_count,
+                    "errors_count": total_stats.errors_count,
+                    "report_xlsx_path": None,
+                    "report_html_path": None,
+                }
+                self.db.finish_scan_run(run_id, status, final_stats)
+
+                store_snippets = settings.get("store_snippets", "true").lower() == "true"
+                report_fn = self._report_fn
+                if report_fn is not None:
+                    xlsx_path, html_path = report_fn(self.db, run_id, self.reports_dir, store_snippets)
+                    self.db.update_scan_run_reports(run_id, str(xlsx_path), str(html_path))
+
+                retention_days = int(settings.get("report_retention_days", "90") or 0)
+                if self._retention_fn is not None and retention_days > 0:
+                    self._retention_fn(self.reports_dir, retention_days)
+
+                if notify and self._notify_fn is not None:
+                    run_row = self.db.get_scan_run(run_id) or {}
+                    new_findings = self.db.list_findings({"scan_run_id": run_id})
+                    try:
+                        notify_errors = self._notify_fn(run_row, new_findings, settings, self.secrets) or []
+                    except Exception as exc:
+                        notify_errors = [f"Notify error: {exc}"]
+                    for nerr in notify_errors:
+                        print(f"[notify] {nerr}", file=sys.stderr)
                         if progress_cb:
                             progress_cb(
                                 ProgressEvent(
-                                    portal_name=str(portal["name"]),
-                                    done_portals=done,
+                                    portal_name="Thông báo",
+                                    done_portals=len(portals),
                                     total_portals=len(portals),
                                     pages_scanned=total_stats.pages_scanned,
                                     files_scanned=total_stats.files_scanned,
                                     findings_new=total_stats.findings_new,
-                                    message=msg,
+                                    message=f"Cảnh báo thông báo: {nerr}",
                                 )
                             )
-
-            if not portals:
-                status = "completed"
-            elif portal_failures == len(portals):
-                status = "failed"
-            elif portal_failures > 0:
-                status = "partial"
-            else:
-                status = "completed"
-
-            final_stats: dict[str, Any] = {
-                "pages_scanned": total_stats.pages_scanned,
-                "files_scanned": total_stats.files_scanned,
-                "findings_new": total_stats.findings_new,
-                "findings_removed_suspected": total_stats.findings_removed_suspected,
-                "needs_ocr_count": total_stats.needs_ocr_count,
-                "errors_count": total_stats.errors_count,
-                "report_xlsx_path": None,
-                "report_html_path": None,
-            }
-            self.db.finish_scan_run(run_id, status, final_stats)
-
-            store_snippets = settings.get("store_snippets", "true").lower() == "true"
-            report_fn = self._report_fn
-            if report_fn is not None:
-                xlsx_path, html_path = report_fn(self.db, run_id, self.reports_dir, store_snippets)
-                self.db.update_scan_run_reports(run_id, str(xlsx_path), str(html_path))
-
-            retention_days = int(settings.get("report_retention_days", "90") or 0)
-            if self._retention_fn is not None and retention_days > 0:
-                self._retention_fn(self.reports_dir, retention_days)
-
-            if notify and self._notify_fn is not None:
-                run_row = self.db.get_scan_run(run_id) or {}
-                new_findings = self.db.list_findings({"scan_run_id": run_id})
-                try:
-                    self._notify_fn(run_row, new_findings, settings, self.secrets)
-                except Exception:
-                    pass
+            except Exception:
+                self.db.finish_scan_run(
+                    run_id,
+                    "failed",
+                    {
+                        "pages_scanned": total_stats.pages_scanned,
+                        "files_scanned": total_stats.files_scanned,
+                        "findings_new": total_stats.findings_new,
+                        "findings_removed_suspected": total_stats.findings_removed_suspected,
+                        "needs_ocr_count": total_stats.needs_ocr_count,
+                        "errors_count": total_stats.errors_count + 1,
+                        "report_xlsx_path": None,
+                        "report_html_path": None,
+                    },
+                )
+                raise
 
             return run_id
 
@@ -397,6 +429,9 @@ class ScanRunner:
                         run_id, portal_id, page_url, "", parsed.doc, content_hash,
                         keywords, exclusions, store_snippets, stats,
                     )
+                self._verify_open_findings_for_docs(
+                    portal_id, page_url, [parsed.doc], keywords, exclusions, stats,
+                )
 
                 if depth < max_depth:
                     for link in parsed.page_links:
@@ -543,6 +578,36 @@ class ScanRunner:
                     run_id, portal_id, url, parent_url, doc, doc_hash,
                     keywords, exclusions, store_snippets, stats,
                 )
+        if not any(d.warning in {"parse_error", "unsupported_no_converter", "unsupported_archive", "archive_encrypted", "archive_limit_exceeded", "needs_ocr"} for d in docs):
+            self._verify_open_findings_for_docs(
+                portal_id, url, docs, keywords, exclusions, stats,
+            )
+
+    def _verify_open_findings_for_docs(
+        self,
+        portal_id: int,
+        url: str,
+        docs: list[ExtractedDocument],
+        keywords: list[KeywordRule],
+        exclusions: list[ExclusionRule],
+        stats: _PortalStats,
+    ) -> None:
+        open_rows = [
+            f for f in self.db.list_open_findings_for_portal(portal_id)
+            if f["url"] == url and not f["removed_detected_at"]
+        ]
+        if not open_rows:
+            return
+        matched_ids: set[int] = set()
+        for d in docs:
+            if d.text:
+                for m in match_document(d.text, d.source_type, keywords, exclusions, store_snippets=False):
+                    matched_ids.add(m.keyword_id)
+        ts = utc_now_iso()
+        for row in open_rows:
+            if int(row["keyword_id"]) not in matched_ids:
+                self.db.mark_finding_removed_suspected(int(row["id"]), ts)
+                stats.findings_removed_suspected += 1
 
     def _match_and_record(
         self,

@@ -39,15 +39,18 @@ def canonicalize_url(raw_url: str, base_url: str | None = None) -> str | None:
     cleaned = (raw_url or "").strip()
     if not cleaned:
         return None
-    joined = urljoin(base_url, cleaned) if base_url else cleaned
-    parts = urlsplit(joined)
-    scheme = parts.scheme.lower()
-    if scheme not in {"http", "https"}:
+    try:
+        joined = urljoin(base_url, cleaned) if base_url else cleaned
+        parts = urlsplit(joined)
+        scheme = parts.scheme.lower()
+        if scheme not in {"http", "https"}:
+            return None
+        host = (parts.hostname or "").lower()
+        if not host:
+            return None
+        port = parts.port
+    except ValueError:
         return None
-    host = (parts.hostname or "").lower()
-    if not host:
-        return None
-    port = parts.port
     default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
     netloc = host if (port is None or default_port) else f"{host}:{port}"
 

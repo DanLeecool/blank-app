@@ -22,19 +22,42 @@ _MAX_SHEET_COLS = 200
 def _collect_table_lines(table) -> list[str]:
     out: list[str] = []
     for row in table.rows:
-        cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+        cells: list[str] = []
+        nested_lines: list[str] = []
+        for cell in row.cells:
+            txt = cell.text.strip()
+            if txt:
+                cells.append(txt)
+            for nested in cell.tables:
+                nested_lines.extend(_collect_table_lines(nested))
         if cells:
             out.append(" | ".join(cells))
+        out.extend(nested_lines)
     return out
 
 
 def extract_docx(content: bytes, source_type: str = "docx", sub_path: str = "") -> ExtractedDocument:
-    """Extract headers, footers, body paragraphs, and tables from DOCX bytes."""
+    """Extract all section headers/footers (incl. first/even pages), paragraphs, and nested tables."""
     try:
         document = docx.Document(io.BytesIO(content))
         parts: list[str] = []
+        seen_hf_ids: set[int] = set()
         for section in document.sections:
-            for hf in (section.header, section.footer):
+            hf_candidates = [
+                section.header,
+                section.footer,
+                section.first_page_header,
+                section.first_page_footer,
+                section.even_page_header,
+                section.even_page_footer,
+            ]
+            for hf in hf_candidates:
+                if hf is None or hf.is_linked_to_previous:
+                    continue
+                hf_key = id(hf._element)
+                if hf_key in seen_hf_ids:
+                    continue
+                seen_hf_ids.add(hf_key)
                 for p in hf.paragraphs:
                     if p.text.strip():
                         parts.append(p.text.strip())
@@ -83,8 +106,19 @@ def extract_doc(content: bytes, source_type: str = "doc", sub_path: str = "") ->
         in_file.write_bytes(content)
 
         if soffice:
+            lo_profile = tmp_path / "lo_profile"
+            lo_profile.mkdir(exist_ok=True)
             proc = subprocess.run(
-                [soffice, "--headless", "--convert-to", "docx", "--outdir", str(tmp_path), str(in_file)],
+                [
+                    soffice,
+                    "--headless",
+                    f"-env:UserInstallation={lo_profile.as_uri()}",
+                    "--convert-to",
+                    "docx",
+                    "--outdir",
+                    str(tmp_path),
+                    str(in_file),
+                ],
                 capture_output=True,
                 text=True,
                 timeout=60,

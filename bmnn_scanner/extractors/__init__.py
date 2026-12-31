@@ -75,6 +75,13 @@ def detect_kind(
             return "xls"
         return "doc"
 
+    ct = (content_type or "").lower()
+    if "html" in ct:
+        return "html"
+    lead = content[:256].lstrip().lower()
+    if lead.startswith((b"<!doctype html", b"<html")):
+        return "html"
+
     cd_kind = _ext_from_disposition(content_disposition)
     if cd_kind:
         return cd_kind
@@ -83,9 +90,6 @@ def detect_kind(
     if url_kind:
         return url_kind
 
-    ct = (content_type or "").lower()
-    if "html" in ct:
-        return "html"
     if "pdf" in ct:
         return "pdf"
     if "wordprocessingml" in ct:

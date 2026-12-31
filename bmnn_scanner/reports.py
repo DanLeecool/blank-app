@@ -207,7 +207,7 @@ def _write_html(
     unparsed: list[dict[str, Any]],
     store_snippets: bool,
 ) -> None:
-    esc = lambda x: html.escape(str(x or ""), quote=True)
+    esc = lambda x: html.escape("" if x is None else str(x), quote=True)
     portals_list = sorted({str(f.get("portal_name", "")) for f in findings if f.get("portal_name")})
 
     finding_rows_html: list[str] = []
@@ -338,7 +338,16 @@ def export_reports(
     reports_dir = Path(reports_dir)
     reports_dir.mkdir(parents=True, exist_ok=True)
     run = db.get_scan_run(run_id) or {"id": run_id}
-    findings = db.list_findings({"scan_run_id": run_id})
+    run_findings = db.list_findings({"scan_run_id": run_id})
+    seen_ids = {int(f["id"]) for f in run_findings}
+    findings = list(run_findings)
+    for st_name in ("new", "investigating"):
+        for f in db.list_findings({"status": st_name}):
+            if int(f["id"]) not in seen_ids:
+                seen_ids.add(int(f["id"]))
+                findings.append(f)
+    sev_order = {"high": 0, "medium": 1, "low": 2}
+    findings.sort(key=lambda x: (sev_order.get(str(x.get("severity", "")), 9), -int(x.get("id", 0))))
     unparsed = db.list_unparsed_items(status="new")
     portals = db.list_portals(enabled_only=False)
 
