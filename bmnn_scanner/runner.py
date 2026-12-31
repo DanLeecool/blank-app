@@ -26,6 +26,8 @@ from bmnn_scanner.extractors import (
     parse_html,
 )
 from bmnn_scanner.matcher import ExclusionRule, KeywordRule, match_document
+from bmnn_scanner.notifier import send_notifications
+from bmnn_scanner.reports import export_reports, purge_old_reports
 
 
 @dataclass
@@ -107,9 +109,9 @@ class ScanRunner:
         self.lock_path = Path(lock_path)
         self.secrets = secrets or EnvSecrets()
         self.ocr_provider = ocr_provider
-        self._report_fn = report_fn
-        self._retention_fn = retention_fn
-        self._notify_fn = notify_fn
+        self._report_fn = report_fn if report_fn is not None else export_reports
+        self._retention_fn = retention_fn if retention_fn is not None else purge_old_reports
+        self._notify_fn = notify_fn if notify_fn is not None else send_notifications
 
     def run_scan(
         self,
