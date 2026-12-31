@@ -1,0 +1,631 @@
+"""Scan orchestrator: concurrent-per-portal execution, dedup, open-finding re-check, and hooks."""
+
+from __future__ import annotations
+
+import hashlib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from bmnn_scanner.config import EnvSecrets
+from bmnn_scanner.crawler import (
+    PortalClient,
+    canonicalize_url,
+    discover_feed_urls,
+    is_allowed_asset,
+    is_same_host,
+)
+from bmnn_scanner.db import Database, ScanLock, utc_now_iso
+from bmnn_scanner.extractors import (
+    ExtractedDocument,
+    OcrProvider,
+    detect_kind,
+    extract_content,
+    parse_html,
+)
+from bmnn_scanner.matcher import ExclusionRule, KeywordRule, match_document
+
+
+@dataclass
+class ProgressEvent:
+    portal_name: str
+    done_portals: int
+    total_portals: int
+    pages_scanned: int
+    files_scanned: int
+    findings_new: int
+    message: str
+
+
+@dataclass
+class _PortalStats:
+    pages_scanned: int = 0
+    files_scanned: int = 0
+    findings_new: int = 0
+    findings_removed_suspected: int = 0
+    needs_ocr_count: int = 0
+    errors_count: int = 0
+    root_failed: bool = False
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _load_rules(db: Database) -> tuple[list[KeywordRule], list[ExclusionRule]]:
+    keywords = [
+        KeywordRule(
+            id=int(k["id"]),
+            rule_code=str(k["rule_code"]),
+            label=str(k["label"]),
+            pattern=str(k["pattern"]),
+            match_type=str(k["match_type"]),
+            severity=str(k["severity"]),
+            accent_sensitive=bool(k["accent_sensitive"]),
+            case_sensitive=bool(k["case_sensitive"]),
+            target_scope=str(k["target_scope"]),
+            enabled=bool(k["enabled"]),
+        )
+        for k in db.list_keywords(enabled_only=True)
+    ]
+    exclusions = [
+        ExclusionRule(
+            id=int(e["id"]),
+            phrase=str(e["phrase"]),
+            applies_to_keyword_id=int(e["applies_to_keyword_id"]) if e["applies_to_keyword_id"] is not None else None,
+            is_regex=bool(e["is_regex"]),
+            enabled=bool(e["enabled"]),
+        )
+        for e in db.list_exclusions(enabled_only=True)
+    ]
+    return keywords, exclusions
+
+
+def _looks_like_asset_url(url: str) -> bool:
+    lower = url.split("?", 1)[0].lower()
+    return any(lower.endswith(ext) for ext in (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".zip", ".rar"))
+
+
+class ScanRunner:
+    """Runs incremental or deep scans across enabled portals using a shared ScanLock."""
+
+    def __init__(
+        self,
+        db: Database,
+        reports_dir: Path,
+        lock_path: Path,
+        secrets: EnvSecrets | None = None,
+        ocr_provider: OcrProvider | None = None,
+        report_fn: Callable[[Database, int, Path, bool], tuple[Path, Path]] | None = None,
+        retention_fn: Callable[[Path, int], int] | None = None,
+        notify_fn: Callable[[dict[str, Any], list[dict[str, Any]], dict[str, str], EnvSecrets], list[str]] | None = None,
+    ) -> None:
+        self.db = db
+        self.reports_dir = Path(reports_dir)
+        self.lock_path = Path(lock_path)
+        self.secrets = secrets or EnvSecrets()
+        self.ocr_provider = ocr_provider
+        self._report_fn = report_fn
+        self._retention_fn = retention_fn
+        self._notify_fn = notify_fn
+
+    def run_scan(
+        self,
+        mode: str = "incremental",
+        portal_ids: list[int] | None = None,
+        force_rescan: bool = False,
+        triggered_by: str = "cli",
+        notify: bool = True,
+        progress_cb: Callable[[ProgressEvent], None] | None = None,
+    ) -> int:
+        if mode not in {"incremental", "deep"}:
+            raise ValueError(f"Invalid mode: {mode}")
+
+        with ScanLock(self.lock_path):
+            settings = self.db.get_settings()
+            portals = self.db.list_portals(enabled_only=True)
+            if portal_ids is not None:
+                wanted = {int(pid) for pid in portal_ids}
+                portals = [p for p in self.db.list_portals(enabled_only=False) if int(p["id"]) in wanted]
+
+            keywords, exclusions = _load_rules(self.db)
+            run_id = self.db.create_scan_run(
+                mode=mode,
+                force_rescan=force_rescan,
+                triggered_by=triggered_by,
+                portals_total=len(portals),
+            )
+
+            max_workers = max(1, int(settings.get("max_concurrent_portals", "4")))
+            total_stats = _PortalStats()
+            portal_failures = 0
+            done = 0
+
+            if portals:
+                with ThreadPoolExecutor(max_workers=min(max_workers, len(portals))) as pool:
+                    futures = {
+                        pool.submit(
+                            self._scan_portal,
+                            run_id,
+                            portal,
+                            mode,
+                            force_rescan,
+                            keywords,
+                            exclusions,
+                            settings,
+                        ): portal
+                        for portal in portals
+                    }
+                    for fut in as_completed(futures):
+                        portal = futures[fut]
+                        done += 1
+                        try:
+                            st = fut.result()
+                            total_stats.pages_scanned += st.pages_scanned
+                            total_stats.files_scanned += st.files_scanned
+                            total_stats.findings_new += st.findings_new
+                            total_stats.findings_removed_suspected += st.findings_removed_suspected
+                            total_stats.needs_ocr_count += st.needs_ocr_count
+                            total_stats.errors_count += st.errors_count
+                            if st.root_failed:
+                                portal_failures += 1
+                            msg = f"Xong {portal['name']}: +{st.findings_new} cảnh báo mới"
+                        except Exception as exc:
+                            portal_failures += 1
+                            total_stats.errors_count += 1
+                            msg = f"Lỗi {portal['name']}: {exc}"
+
+                        if progress_cb:
+                            progress_cb(
+                                ProgressEvent(
+                                    portal_name=str(portal["name"]),
+                                    done_portals=done,
+                                    total_portals=len(portals),
+                                    pages_scanned=total_stats.pages_scanned,
+                                    files_scanned=total_stats.files_scanned,
+                                    findings_new=total_stats.findings_new,
+                                    message=msg,
+                                )
+                            )
+
+            if not portals:
+                status = "completed"
+            elif portal_failures == len(portals):
+                status = "failed"
+            elif portal_failures > 0:
+                status = "partial"
+            else:
+                status = "completed"
+
+            final_stats: dict[str, Any] = {
+                "pages_scanned": total_stats.pages_scanned,
+                "files_scanned": total_stats.files_scanned,
+                "findings_new": total_stats.findings_new,
+                "findings_removed_suspected": total_stats.findings_removed_suspected,
+                "needs_ocr_count": total_stats.needs_ocr_count,
+                "errors_count": total_stats.errors_count,
+                "report_xlsx_path": None,
+                "report_html_path": None,
+            }
+            self.db.finish_scan_run(run_id, status, final_stats)
+
+            store_snippets = settings.get("store_snippets", "true").lower() == "true"
+            report_fn = self._report_fn
+            if report_fn is not None:
+                xlsx_path, html_path = report_fn(self.db, run_id, self.reports_dir, store_snippets)
+                self.db.update_scan_run_reports(run_id, str(xlsx_path), str(html_path))
+
+            retention_days = int(settings.get("report_retention_days", "90") or 0)
+            if self._retention_fn is not None and retention_days > 0:
+                self._retention_fn(self.reports_dir, retention_days)
+
+            if notify and self._notify_fn is not None:
+                run_row = self.db.get_scan_run(run_id) or {}
+                new_findings = self.db.list_findings({"scan_run_id": run_id})
+                try:
+                    self._notify_fn(run_row, new_findings, settings, self.secrets)
+                except Exception:
+                    pass
+
+            return run_id
+
+    def _scan_portal(
+        self,
+        run_id: int,
+        portal: dict[str, Any],
+        mode: str,
+        force_rescan: bool,
+        keywords: list[KeywordRule],
+        exclusions: list[ExclusionRule],
+        settings: dict[str, str],
+    ) -> _PortalStats:
+        stats = _PortalStats()
+        portal_id = int(portal["id"])
+        base_url = canonicalize_url(str(portal["base_url"])) or str(portal["base_url"])
+        timeout_sec = int(settings.get("request_timeout_sec", "20"))
+        max_file_mb = int(settings.get("max_file_mb", "25"))
+        max_zip_mb = int(settings.get("max_zip_uncompressed_mb", "50"))
+        max_zip_files = int(settings.get("max_zip_files", "30"))
+        store_snippets = settings.get("store_snippets", "true").lower() == "true"
+        allowed_assets = list(portal.get("allowed_asset_domains") or [])
+
+        max_pages = (
+            int(portal.get("incremental_max_pages", 40))
+            if mode == "incremental"
+            else int(portal.get("max_pages", 100))
+        )
+        max_depth = 1 if mode == "incremental" else int(portal.get("max_depth", 2))
+
+        with PortalClient(portal, timeout_sec=timeout_sec, max_file_mb=max_file_mb) as client:
+            queue: deque[tuple[str, int]] = deque()
+            queued_pages: set[str] = set()
+            queued_assets: list[tuple[str, str]] = []
+            seen_asset_set: set[str] = set()
+
+            def _enqueue_page(raw_url: str, depth: int) -> None:
+                canon = canonicalize_url(raw_url, base_url)
+                if not canon or not is_same_host(canon, base_url):
+                    return
+                if canon in queued_pages:
+                    return
+                if _looks_like_asset_url(canon):
+                    _enqueue_asset(canon, base_url)
+                    return
+                queued_pages.add(canon)
+                queue.append((canon, depth))
+
+            def _enqueue_asset(raw_url: str, parent: str) -> None:
+                canon = canonicalize_url(raw_url, parent)
+                if not canon or not is_allowed_asset(canon, base_url, allowed_assets):
+                    return
+                if canon not in seen_asset_set:
+                    seen_asset_set.add(canon)
+                    queued_assets.append((canon, parent))
+
+            _enqueue_page(base_url, 0)
+            if mode == "incremental":
+                for u in discover_feed_urls(client, base_url, list(portal.get("seed_paths") or [])):
+                    _enqueue_page(u, 1)
+
+            root_checked = False
+            checked_urls: set[str] = set()
+
+            while queue and stats.pages_scanned < max_pages:
+                page_url, depth = queue.popleft()
+                seen = self.db.get_seen_url(portal_id, page_url)
+                etag = "" if force_rescan else (seen["etag"] if seen else "")
+                last_mod = "" if force_rescan else (seen["last_modified"] if seen else "")
+
+                res = client.fetch(page_url, etag=etag, last_modified=last_mod, allow_asset_domains=False)
+                if not root_checked and page_url == base_url:
+                    root_checked = True
+                    if res.error_reason is not None or res.status_code >= 400:
+                        stats.root_failed = True
+
+                if res.error_reason is not None:
+                    stats.errors_count += 1
+                    self.db.record_unparsed_item(
+                        {
+                            "portal_id": portal_id,
+                            "url": page_url,
+                            "parent_page_url": "",
+                            "source_type": "html",
+                            "reason": res.error_reason,
+                            "detail": res.error_detail,
+                        }
+                    )
+                    continue
+
+                if res.not_modified:
+                    checked_urls.add(page_url)
+                    continue
+
+                if res.status_code >= 400:
+                    if res.status_code in {404, 410}:
+                        open_rows = [
+                            f for f in self.db.list_open_findings_for_portal(portal_id)
+                            if f["url"] == page_url and not f["removed_detected_at"]
+                        ]
+                        if open_rows:
+                            ts = utc_now_iso()
+                            for row in open_rows:
+                                self.db.mark_finding_removed_suspected(int(row["id"]), ts)
+                                stats.findings_removed_suspected += 1
+                            checked_urls.add(page_url)
+                            continue
+                    stats.errors_count += 1
+                    self.db.record_unparsed_item(
+                        {
+                            "portal_id": portal_id,
+                            "url": page_url,
+                            "parent_page_url": "",
+                            "source_type": "html",
+                            "reason": "http_error",
+                            "detail": f"HTTP {res.status_code}",
+                        }
+                    )
+                    continue
+
+                checked_urls.add(page_url)
+                kind = detect_kind(res.body, res.content_type, res.final_url, res.content_disposition)
+                if kind != "html":
+                    stats.files_scanned += 1
+                    self._process_binary_payload(
+                        run_id, portal_id, page_url, "", res, kind, seen, force_rescan,
+                        keywords, exclusions, store_snippets, max_zip_mb, max_zip_files, stats,
+                    )
+                    continue
+
+                stats.pages_scanned += 1
+                parsed = parse_html(res.body, res.final_url, res.content_type)
+                if parsed.doc.warning:
+                    self.db.record_unparsed_item(
+                        {
+                            "portal_id": portal_id,
+                            "url": page_url,
+                            "parent_page_url": "",
+                            "source_type": "html",
+                            "reason": parsed.doc.warning,
+                            "detail": parsed.doc.detail,
+                        }
+                    )
+
+                content_hash = _sha256_text(parsed.doc.text)
+                unchanged = (
+                    not force_rescan
+                    and seen is not None
+                    and seen["content_hash"] == content_hash
+                )
+                self.db.upsert_seen_url(
+                    {
+                        "portal_id": portal_id,
+                        "url": page_url,
+                        "url_type": "html",
+                        "etag": res.etag,
+                        "last_modified": res.last_modified,
+                        "content_hash": content_hash,
+                        "last_status": res.status_code,
+                        "error_message": "",
+                    }
+                )
+                if not unchanged:
+                    self._match_and_record(
+                        run_id, portal_id, page_url, "", parsed.doc, content_hash,
+                        keywords, exclusions, store_snippets, stats,
+                    )
+
+                if depth < max_depth:
+                    for link in parsed.page_links:
+                        _enqueue_page(link, depth + 1)
+                for asset in parsed.asset_links:
+                    _enqueue_asset(asset, page_url)
+
+            # Process discovered attachments
+            for asset_url, parent_url in queued_assets:
+                seen = self.db.get_seen_url(portal_id, asset_url)
+                if (
+                    mode == "incremental"
+                    and not force_rescan
+                    and seen is not None
+                    and seen["content_hash"]
+                    and not seen["etag"]
+                    and not seen["last_modified"]
+                ):
+                    continue
+
+                etag = "" if force_rescan else (seen["etag"] if seen else "")
+                last_mod = "" if force_rescan else (seen["last_modified"] if seen else "")
+                res = client.fetch(asset_url, etag=etag, last_modified=last_mod, allow_asset_domains=True)
+                if res.error_reason is not None:
+                    stats.errors_count += 1
+                    self.db.record_unparsed_item(
+                        {
+                            "portal_id": portal_id,
+                            "url": asset_url,
+                            "parent_page_url": parent_url,
+                            "source_type": "file",
+                            "reason": res.error_reason,
+                            "detail": res.error_detail,
+                        }
+                    )
+                    continue
+                if res.not_modified:
+                    checked_urls.add(asset_url)
+                    continue
+                if res.status_code >= 400:
+                    if res.status_code in {404, 410}:
+                        open_rows = [
+                            f for f in self.db.list_open_findings_for_portal(portal_id)
+                            if f["url"] == asset_url and not f["removed_detected_at"]
+                        ]
+                        if open_rows:
+                            ts = utc_now_iso()
+                            for row in open_rows:
+                                self.db.mark_finding_removed_suspected(int(row["id"]), ts)
+                                stats.findings_removed_suspected += 1
+                            checked_urls.add(asset_url)
+                            continue
+                    stats.errors_count += 1
+                    self.db.record_unparsed_item(
+                        {
+                            "portal_id": portal_id,
+                            "url": asset_url,
+                            "parent_page_url": parent_url,
+                            "source_type": "file",
+                            "reason": "http_error",
+                            "detail": f"HTTP {res.status_code}",
+                        }
+                    )
+                    continue
+
+                checked_urls.add(asset_url)
+                stats.files_scanned += 1
+                kind = detect_kind(res.body, res.content_type, res.final_url, res.content_disposition)
+                self._process_binary_payload(
+                    run_id, portal_id, asset_url, parent_url, res, kind, seen, force_rescan,
+                    keywords, exclusions, store_snippets, max_zip_mb, max_zip_files, stats,
+                )
+
+            # Re-verify open findings (even if they rotated off the homepage)
+            if mode == "incremental":
+                self._recheck_open_findings(
+                    client, portal_id, allowed_assets, keywords, exclusions,
+                    max_zip_mb, max_zip_files, checked_urls, stats,
+                )
+
+        self.db.mark_portal_scanned(portal_id, utc_now_iso())
+        return stats
+
+    def _process_binary_payload(
+        self,
+        run_id: int,
+        portal_id: int,
+        url: str,
+        parent_url: str,
+        res: Any,
+        kind: str,
+        seen: dict[str, Any] | None,
+        force_rescan: bool,
+        keywords: list[KeywordRule],
+        exclusions: list[ExclusionRule],
+        store_snippets: bool,
+        max_zip_mb: int,
+        max_zip_files: int,
+        stats: _PortalStats,
+    ) -> None:
+        docs = extract_content(
+            res.body,
+            kind,
+            max_zip_uncompressed_mb=max_zip_mb,
+            max_zip_files=max_zip_files,
+            ocr_provider=self.ocr_provider,
+        )
+        combined_text = "\n".join(d.text for d in docs if d.text)
+        content_hash = _sha256_text(combined_text) if combined_text else _sha256_text(f"empty:{kind}:{len(res.body)}")
+        unchanged = (
+            not force_rescan
+            and seen is not None
+            and seen["content_hash"] == content_hash
+        )
+        self.db.upsert_seen_url(
+            {
+                "portal_id": portal_id,
+                "url": url,
+                "url_type": "file",
+                "etag": res.etag,
+                "last_modified": res.last_modified,
+                "content_hash": content_hash,
+                "last_status": res.status_code,
+                "error_message": "",
+            }
+        )
+        for doc in docs:
+            if doc.warning:
+                if doc.warning == "needs_ocr":
+                    stats.needs_ocr_count += 1
+                self.db.record_unparsed_item(
+                    {
+                        "portal_id": portal_id,
+                        "url": f"{url}#{doc.sub_path}" if doc.sub_path else url,
+                        "parent_page_url": parent_url,
+                        "source_type": doc.source_type,
+                        "reason": doc.warning,
+                        "detail": doc.detail,
+                    }
+                )
+            if not unchanged and doc.text:
+                doc_hash = _sha256_text(doc.text)
+                self._match_and_record(
+                    run_id, portal_id, url, parent_url, doc, doc_hash,
+                    keywords, exclusions, store_snippets, stats,
+                )
+
+    def _match_and_record(
+        self,
+        run_id: int,
+        portal_id: int,
+        url: str,
+        parent_url: str,
+        doc: ExtractedDocument,
+        content_hash: str,
+        keywords: list[KeywordRule],
+        exclusions: list[ExclusionRule],
+        store_snippets: bool,
+        stats: _PortalStats,
+    ) -> None:
+        matches = match_document(doc.text, doc.source_type, keywords, exclusions, store_snippets=store_snippets)
+        for m in matches:
+            inserted = self.db.record_finding(
+                {
+                    "scan_run_id": run_id,
+                    "portal_id": portal_id,
+                    "url": url,
+                    "source_type": doc.source_type,
+                    "parent_page_url": parent_url,
+                    "page_title": doc.title or doc.sub_path,
+                    "keyword_id": m.keyword_id,
+                    "rule_code": m.rule_code,
+                    "severity": m.severity,
+                    "match_count": m.match_count,
+                    "snippet": m.snippet,
+                    "content_hash": content_hash,
+                }
+            )
+            if inserted:
+                stats.findings_new += 1
+
+    def _recheck_open_findings(
+        self,
+        client: PortalClient,
+        portal_id: int,
+        allowed_assets: list[str],
+        keywords: list[KeywordRule],
+        exclusions: list[ExclusionRule],
+        max_zip_mb: int,
+        max_zip_files: int,
+        checked_urls: set[str],
+        stats: _PortalStats,
+    ) -> None:
+        open_findings = self.db.list_open_findings_for_portal(portal_id)
+        by_url: dict[str, list[dict[str, Any]]] = {}
+        for f in open_findings:
+            if f["removed_detected_at"]:
+                continue
+            by_url.setdefault(str(f["url"]), []).append(f)
+
+        for url, rows in by_url.items():
+            if url in checked_urls:
+                continue
+            res = client.fetch(url, allow_asset_domains=True)
+            if res.error_reason is not None:
+                continue
+            if res.status_code in {404, 410}:
+                ts = utc_now_iso()
+                for row in rows:
+                    self.db.mark_finding_removed_suspected(int(row["id"]), ts)
+                    stats.findings_removed_suspected += 1
+                continue
+            if res.status_code == 200:
+                kind = detect_kind(res.body, res.content_type, res.final_url, res.content_disposition)
+                if kind == "html":
+                    docs = [parse_html(res.body, res.final_url, res.content_type).doc]
+                else:
+                    docs = extract_content(
+                        res.body,
+                        kind,
+                        max_zip_uncompressed_mb=max_zip_mb,
+                        max_zip_files=max_zip_files,
+                        ocr_provider=self.ocr_provider,
+                    )
+                matched_ids: set[int] = set()
+                for d in docs:
+                    if d.text:
+                        for m in match_document(d.text, d.source_type, keywords, exclusions, store_snippets=False):
+                            matched_ids.add(m.keyword_id)
+                ts = utc_now_iso()
+                for row in rows:
+                    if int(row["keyword_id"]) not in matched_ids:
+                        self.db.mark_finding_removed_suspected(int(row["id"]), ts)
+                        stats.findings_removed_suspected += 1
