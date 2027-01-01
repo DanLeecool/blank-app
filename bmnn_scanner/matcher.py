@@ -196,20 +196,74 @@ def _is_excluded_at(
     return False
 
 
+_SEVERITY_DOWNGRADE = {"high": "medium", "medium": "low", "low": "low"}
+
+# Explicit Tier 1 stamps / sensitive PII rules never downgraded on public draft consultations.
+_CONSULTATION_PROTECTED_RULES = {
+    "BM-01",
+    "BM-02",
+    "BM-03",
+    "BM-05",
+    "BM-06",
+    "BM-07",
+    "BM-12",
+    "BM-13",
+    "BM-14",
+    "BM-17",
+}
+
+# Even inside BMNN training articles, real numbered secret dispatches and whistleblower PII stay high.
+_TRAINING_PROTECTED_RULES = {"BM-14", "BM-17"}
+
+_BMNN_TRAINING_RE = re.compile(
+    r"(?:"
+    r"(?:tap huan|tuyen truyen|pho bien|quan triet|trien khai thi hanh|hoi nghi|tim hieu|quy dinh|quy che|huong dan)"
+    r"[\s\S]{0,45}"
+    r"(?:luat bao ve bi mat nha nuoc|cong tac bao ve bi mat nha nuoc|danh muc bi mat nha nuoc|bao ve bi mat nha nuoc|van ban dien tu bi mat)"
+    r"|tong hop\s+\d{1,2}\s+danh muc bi mat nha nuoc"
+    r"|van ban co do\s*[\"“”']?(?:mat|toi mat|tuyet mat)[\"“”']?\s*(?:va\s*[\"“”']?(?:toi mat|tuyet mat)[\"“”']?\s*)?(?:phai|duoc)"
+    r")",
+    re.IGNORECASE,
+)
+
+_PUBLIC_CONSULTATION_RE = re.compile(
+    r"(?:"
+    r"lay y kien[\s\S]{0,25}gop y[\s\S]{0,25}du thao"
+    r"|gop y du thao van ban quy pham phap luat"
+    r"|cong khai lay y kien nhan dan"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def detect_public_context(text: str, source_type: str = "") -> str | None:
+    """Detect benign public legal-training or draft-consultation context for Tier 4 severity downgrade."""
+    if not text:
+        return None
+    folded, _ = fold_vietnamese(text)
+    if _BMNN_TRAINING_RE.search(folded):
+        return "bmnn_training"
+    if (source_type or "").lower() == "html" and _PUBLIC_CONSULTATION_RE.search(folded):
+        return "public_consultation"
+    return None
+
+
 def match_document(
     text: str,
     source_type: str,
     keywords: list[KeywordRule],
     exclusions: list[ExclusionRule],
     store_snippets: bool = True,
+    downgrade_public_context: bool = True,
 ) -> list[MatchResult]:
-    """Match enabled keyword rules against extracted document text with local exclusions."""
+    """Match enabled keyword rules against extracted document text with local exclusions and Tier 4 context filtering."""
     if not text:
         return []
 
     nfc_text = unicodedata.normalize("NFC", text)
     folded_text: str | None = None
     folded_map: list[int] | None = None
+    public_ctx = detect_public_context(nfc_text, source_type) if downgrade_public_context else None
     results: list[MatchResult] = []
 
     for rule in keywords:
@@ -275,13 +329,27 @@ def match_document(
                 first_span = (orig_start, orig_end)
 
         if count > 0 and first_span is not None:
-            snippet = _build_snippet(nfc_text, first_span[0], first_span[1]) if store_snippets else ""
+            eff_severity = rule.severity
+            ctx_tag = ""
+            if public_ctx == "bmnn_training" and rule.rule_code not in _TRAINING_PROTECTED_RULES:
+                eff_severity = _SEVERITY_DOWNGRADE.get(eff_severity, eff_severity)
+                ctx_tag = "[Tuyên truyền/Tập huấn BMNN] "
+            elif public_ctx == "public_consultation" and rule.rule_code not in _CONSULTATION_PROTECTED_RULES:
+                eff_severity = _SEVERITY_DOWNGRADE.get(eff_severity, eff_severity)
+                ctx_tag = "[Góp ý dự thảo công khai] "
+
+            if store_snippets:
+                raw_snip = _build_snippet(nfc_text, first_span[0], first_span[1])
+                snippet = f"{ctx_tag}{raw_snip}"[:160] if ctx_tag else raw_snip
+            else:
+                snippet = ""
+
             results.append(
                 MatchResult(
                     keyword_id=rule.id,
                     rule_code=rule.rule_code,
                     label=rule.label,
-                    severity=rule.severity,
+                    severity=eff_severity,
                     match_count=count,
                     snippet=snippet,
                 )

@@ -24,8 +24,10 @@ from bmnn_scanner.db import Database, ScanLock, utc_now_iso
 from bmnn_scanner.extractors import (
     ExtractedDocument,
     OcrProvider,
+    TesseractOcrProvider,
     detect_kind,
     extract_content,
+    is_ocr_available,
     parse_html,
     render_dom_with_chrome,
 )
@@ -41,6 +43,9 @@ _HIGH_PRIORITY_TERMS = (
     "bi mat",
     "noi bo",
     "khong pho bien",
+    "khong dang tai",
+    "luu hanh",
+    "thu hoi",
     "cao diem",
     "tran ap",
     "phong thu",
@@ -73,6 +78,26 @@ _HIGH_PRIORITY_TERMS = (
     "download",
     "filevanban",
     "dien mat",
+    "to cao",
+    "to-cao",
+    "thanh tra",
+    "thanh-tra",
+    "kiem tra",
+    "kiem-tra",
+    "ky luat",
+    "ky-luat",
+    "nhan su",
+    "nhan-su",
+    "ban chi dao 35",
+    "de thi",
+    "de-thi",
+    "tuyen dung",
+    "tuyen-dung",
+    "ban ve",
+    "hoan cong",
+    "du tru",
+    "ton giao",
+    "dan toc",
 )
 
 _BOILERPLATE_TERMS = (
@@ -209,6 +234,214 @@ class ScanRunner:
         self._notify_fn = notify_fn if notify_fn is not None else send_notifications
         self._chrome_render_fn = chrome_render_fn if chrome_render_fn is not None else render_dom_with_chrome
 
+    def _resolve_ocr_provider(self, settings: dict[str, str]) -> OcrProvider | None:
+        if self.ocr_provider is not None:
+            return self.ocr_provider
+        if settings.get("enable_ocr_fallback", "false").lower() == "true" and is_ocr_available():
+            return TesseractOcrProvider(
+                lang=settings.get("ocr_lang", "vie"),
+                max_pages=int(settings.get("ocr_max_pages", "5") or 5),
+            )
+        return None
+
+    def ocr_pending_pdfs(
+        self,
+        portal_ids: list[int] | None = None,
+        triggered_by: str = "cli",
+        progress_cb: Callable[[ProgressEvent], None] | None = None,
+    ) -> dict[str, int]:
+        """Fetch and OCR all open ``needs_ocr`` PDFs in ``unparsed_items`` and record newly uncovered findings."""
+        with ScanLock(self.lock_path):
+            settings = self.db.get_settings()
+            active_ocr = self.ocr_provider
+            if active_ocr is None and is_ocr_available():
+                active_ocr = TesseractOcrProvider(
+                    lang=settings.get("ocr_lang", "vie"),
+                    max_pages=int(settings.get("ocr_max_pages", "5") or 5),
+                )
+            if active_ocr is None:
+                return {"processed": 0, "ocr_succeeded": 0, "ocr_failed": 0, "findings_new": 0, "run_id": 0}
+
+            items = self.db.list_unparsed_items(status="new", reason="needs_ocr")
+            if portal_ids is not None:
+                wanted = {int(pid) for pid in portal_ids}
+                items = [u for u in items if int(u["portal_id"]) in wanted]
+            if not items:
+                return {"processed": 0, "ocr_succeeded": 0, "ocr_failed": 0, "findings_new": 0, "run_id": 0}
+
+            by_portal: dict[int, list[dict[str, Any]]] = {}
+            for u in items:
+                by_portal.setdefault(int(u["portal_id"]), []).append(u)
+
+            keywords, exclusions = _load_rules(self.db)
+            store_snippets = settings.get("store_snippets", "true").lower() == "true"
+            downgrade_ctx = settings.get("downgrade_public_context", "true").lower() == "true"
+            timeout_sec = int(settings.get("request_timeout_sec", "20"))
+            max_file_mb = int(settings.get("max_file_mb", "25"))
+            max_zip_mb = int(settings.get("max_zip_uncompressed_mb", "50"))
+            max_zip_files = int(settings.get("max_zip_files", "30"))
+            max_workers = max(1, min(int(settings.get("max_concurrent_portals", "4")), len(by_portal)))
+
+            run_id = self.db.create_scan_run(
+                mode="ocr",
+                force_rescan=True,
+                triggered_by=triggered_by,
+                portals_total=len(by_portal),
+            )
+
+            totals = {"processed": 0, "ocr_succeeded": 0, "ocr_failed": 0, "findings_new": 0, "errors": 0}
+
+            def _process_portal_backlog(pid: int, p_items: list[dict[str, Any]]) -> tuple[str, dict[str, int]]:
+                portal = self.db.get_portal(pid)
+                if not portal:
+                    return f"Portal #{pid}", {"processed": 0, "ocr_succeeded": 0, "ocr_failed": 0, "findings_new": 0, "errors": 0}
+                local = {"processed": 0, "ocr_succeeded": 0, "ocr_failed": 0, "findings_new": 0, "errors": 0}
+                p_stats = _PortalStats()
+                with PortalClient(portal, timeout_sec=timeout_sec, max_file_mb=max_file_mb) as client:
+                    for item in p_items:
+                        raw_url = str(item["url"])
+                        base_asset_url = raw_url.split("#", 1)[0]
+                        parent_url = str(item.get("parent_page_url") or "")
+                        local["processed"] += 1
+                        res = client.fetch(base_asset_url, allow_asset_domains=True)
+                        if res.error_reason is not None or res.status_code >= 400:
+                            local["ocr_failed"] += 1
+                            local["errors"] += 1
+                            continue
+                        kind = detect_kind(res.body, res.content_type, res.final_url, res.content_disposition)
+                        docs = extract_content(
+                            res.body,
+                            kind,
+                            max_zip_uncompressed_mb=max_zip_mb,
+                            max_zip_files=max_zip_files,
+                            ocr_provider=active_ocr,
+                        )
+                        combined = "\n".join(d.text for d in docs if d.text)
+                        still_needs_ocr = any(d.warning == "needs_ocr" for d in docs)
+                        if combined and not still_needs_ocr:
+                            local["ocr_succeeded"] += 1
+                            self.db.resolve_unparsed_item(
+                                pid,
+                                raw_url,
+                                "needs_ocr",
+                                f"Đã OCR tiếng Việt ({len(combined)} ký tự)",
+                            )
+                            self.db.upsert_seen_url(
+                                {
+                                    "portal_id": pid,
+                                    "url": base_asset_url,
+                                    "url_type": "file",
+                                    "etag": res.etag,
+                                    "last_modified": res.last_modified,
+                                    "content_hash": _sha256_text(combined),
+                                    "last_status": res.status_code,
+                                    "error_message": "",
+                                }
+                            )
+                            before = p_stats.findings_new
+                            for doc in docs:
+                                if doc.text:
+                                    self._match_and_record(
+                                        run_id,
+                                        pid,
+                                        base_asset_url,
+                                        parent_url,
+                                        doc,
+                                        _sha256_text(doc.text),
+                                        keywords,
+                                        exclusions,
+                                        store_snippets,
+                                        p_stats,
+                                        downgrade_public_context=downgrade_ctx,
+                                    )
+                            local["findings_new"] += p_stats.findings_new - before
+                        else:
+                            local["ocr_failed"] += 1
+                p_status = "alert" if local["findings_new"] > 0 else ("error" if local["errors"] > 0 else "ok")
+                self.db.record_scan_run_portal(
+                    run_id,
+                    pid,
+                    {
+                        "status": p_status,
+                        "pages_scanned": 0,
+                        "files_scanned": local["processed"],
+                        "findings_new": local["findings_new"],
+                        "errors_count": local["errors"],
+                        "needs_ocr_count": local["ocr_failed"],
+                    },
+                )
+                return str(portal["name"]), local
+
+            done = 0
+            try:
+                with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    futs = {
+                        pool.submit(_process_portal_backlog, pid, p_items): pid
+                        for pid, p_items in by_portal.items()
+                    }
+                    for fut in as_completed(futs):
+                        done += 1
+                        pname, loc = fut.result()
+                        for k in totals:
+                            totals[k] += loc[k]
+                        if progress_cb:
+                            progress_cb(
+                                ProgressEvent(
+                                    portal_name=pname,
+                                    done_portals=done,
+                                    total_portals=len(by_portal),
+                                    pages_scanned=0,
+                                    files_scanned=totals["processed"],
+                                    findings_new=totals["findings_new"],
+                                    message=(
+                                        f"OCR {pname}: {loc['ocr_succeeded']}/{loc['processed']} PDF đọc được, "
+                                        f"+{loc['findings_new']} cảnh báo mới"
+                                    ),
+                                )
+                            )
+
+                self.db.finish_scan_run(
+                    run_id,
+                    "completed",
+                    {
+                        "pages_scanned": 0,
+                        "files_scanned": totals["processed"],
+                        "findings_new": totals["findings_new"],
+                        "findings_removed_suspected": 0,
+                        "needs_ocr_count": totals["ocr_failed"],
+                        "errors_count": totals["errors"],
+                        "report_xlsx_path": None,
+                        "report_html_path": None,
+                    },
+                )
+                if self._report_fn is not None:
+                    xlsx_path, html_path = self._report_fn(self.db, run_id, self.reports_dir, store_snippets)
+                    self.db.update_scan_run_reports(run_id, str(xlsx_path), str(html_path))
+            except Exception:
+                self.db.finish_scan_run(
+                    run_id,
+                    "failed",
+                    {
+                        "pages_scanned": 0,
+                        "files_scanned": totals["processed"],
+                        "findings_new": totals["findings_new"],
+                        "findings_removed_suspected": 0,
+                        "needs_ocr_count": totals["ocr_failed"],
+                        "errors_count": totals["errors"] + 1,
+                        "report_xlsx_path": None,
+                        "report_html_path": None,
+                    },
+                )
+                raise
+
+            return {
+                "processed": totals["processed"],
+                "ocr_succeeded": totals["ocr_succeeded"],
+                "ocr_failed": totals["ocr_failed"],
+                "findings_new": totals["findings_new"],
+                "run_id": run_id,
+            }
+
     def run_scan(
         self,
         mode: str = "incremental",
@@ -223,6 +456,7 @@ class ScanRunner:
 
         with ScanLock(self.lock_path):
             settings = self.db.get_settings()
+            active_ocr = self._resolve_ocr_provider(settings)
             portals = self.db.list_portals(enabled_only=True)
             if portal_ids is not None:
                 wanted = {int(pid) for pid in portal_ids}
@@ -254,6 +488,7 @@ class ScanRunner:
                                 keywords,
                                 exclusions,
                                 settings,
+                                active_ocr,
                             ): portal
                             for portal in portals
                         }
@@ -391,6 +626,7 @@ class ScanRunner:
         keywords: list[KeywordRule],
         exclusions: list[ExclusionRule],
         settings: dict[str, str],
+        active_ocr: OcrProvider | None = None,
     ) -> _PortalStats:
         stats = _PortalStats()
         portal_id = int(portal["id"])
@@ -400,6 +636,7 @@ class ScanRunner:
         max_zip_mb = int(settings.get("max_zip_uncompressed_mb", "50"))
         max_zip_files = int(settings.get("max_zip_files", "30"))
         store_snippets = settings.get("store_snippets", "true").lower() == "true"
+        downgrade_ctx = settings.get("downgrade_public_context", "true").lower() == "true"
         enable_js_fallback = settings.get("enable_js_render_fallback", "false").lower() == "true"
         verify_tls = bool(portal.get("verify_tls", True))
         allowed_assets = list(portal.get("allowed_asset_domains") or [])
@@ -517,6 +754,7 @@ class ScanRunner:
                     self._process_binary_payload(
                         run_id, portal_id, page_url, "", res, kind, seen, force_rescan,
                         keywords, exclusions, store_snippets, max_zip_mb, max_zip_files, stats,
+                        active_ocr=active_ocr, downgrade_public_context=downgrade_ctx,
                     )
                     continue
 
@@ -563,9 +801,11 @@ class ScanRunner:
                     self._match_and_record(
                         run_id, portal_id, page_url, "", parsed.doc, content_hash,
                         keywords, exclusions, store_snippets, stats,
+                        downgrade_public_context=downgrade_ctx,
                     )
                 self._verify_open_findings_for_docs(
                     portal_id, page_url, [parsed.doc], keywords, exclusions, stats,
+                    downgrade_public_context=downgrade_ctx,
                 )
 
                 if mode == "incremental" and not feeds_loaded and page_url == base_url:
@@ -585,9 +825,11 @@ class ScanRunner:
             # Process discovered attachments
             for asset_url, parent_url in queued_assets:
                 seen = self.db.get_seen_url(portal_id, asset_url)
+                needs_ocr_retry = active_ocr is not None and self.db.has_open_unparsed(portal_id, asset_url, "needs_ocr")
+                eff_force = force_rescan or needs_ocr_retry
                 if (
                     mode == "incremental"
-                    and not force_rescan
+                    and not eff_force
                     and seen is not None
                     and seen["content_hash"]
                     and not seen["etag"]
@@ -595,8 +837,8 @@ class ScanRunner:
                 ):
                     continue
 
-                etag = "" if force_rescan else (seen["etag"] if seen else "")
-                last_mod = "" if force_rescan else (seen["last_modified"] if seen else "")
+                etag = "" if eff_force else (seen["etag"] if seen else "")
+                last_mod = "" if eff_force else (seen["last_modified"] if seen else "")
                 res = client.fetch(asset_url, etag=etag, last_modified=last_mod, allow_asset_domains=True)
                 if res.error_reason is not None:
                     stats.errors_count += 1
@@ -644,8 +886,9 @@ class ScanRunner:
                 stats.files_scanned += 1
                 kind = detect_kind(res.body, res.content_type, res.final_url, res.content_disposition)
                 self._process_binary_payload(
-                    run_id, portal_id, asset_url, parent_url, res, kind, seen, force_rescan,
+                    run_id, portal_id, asset_url, parent_url, res, kind, seen, eff_force,
                     keywords, exclusions, store_snippets, max_zip_mb, max_zip_files, stats,
+                    active_ocr=active_ocr, downgrade_public_context=downgrade_ctx,
                 )
 
             # Re-verify open findings (even if they rotated off the homepage)
@@ -653,6 +896,7 @@ class ScanRunner:
                 self._recheck_open_findings(
                     client, portal_id, allowed_assets, keywords, exclusions,
                     max_zip_mb, max_zip_files, checked_urls, stats,
+                    active_ocr=active_ocr, downgrade_public_context=downgrade_ctx,
                 )
 
         self.db.mark_portal_scanned(portal_id, utc_now_iso())
@@ -674,13 +918,16 @@ class ScanRunner:
         max_zip_mb: int,
         max_zip_files: int,
         stats: _PortalStats,
+        active_ocr: OcrProvider | None = None,
+        downgrade_public_context: bool = True,
     ) -> None:
+        ocr_to_use = active_ocr if active_ocr is not None else self.ocr_provider
         docs = extract_content(
             res.body,
             kind,
             max_zip_uncompressed_mb=max_zip_mb,
             max_zip_files=max_zip_files,
-            ocr_provider=self.ocr_provider,
+            ocr_provider=ocr_to_use,
         )
         combined_text = "\n".join(d.text for d in docs if d.text)
         content_hash = _sha256_text(combined_text) if combined_text else _sha256_text(f"empty:{kind}:{len(res.body)}")
@@ -702,11 +949,12 @@ class ScanRunner:
             }
         )
         for doc in docs:
+            item_url = f"{url}#{doc.sub_path}" if doc.sub_path else url
             if doc.warning:
                 inserted = self.db.record_unparsed_item(
                     {
                         "portal_id": portal_id,
-                        "url": f"{url}#{doc.sub_path}" if doc.sub_path else url,
+                        "url": item_url,
                         "parent_page_url": parent_url,
                         "source_type": doc.source_type,
                         "reason": doc.warning,
@@ -715,15 +963,24 @@ class ScanRunner:
                 )
                 if inserted and doc.warning == "needs_ocr":
                     stats.needs_ocr_count += 1
+            elif doc.source_type.endswith("pdf") and doc.text and ocr_to_use is not None:
+                self.db.resolve_unparsed_item(
+                    portal_id,
+                    item_url,
+                    "needs_ocr",
+                    f"Đã tự động OCR ({len(doc.text)} ký tự)",
+                )
             if not unchanged and doc.text:
                 doc_hash = _sha256_text(doc.text)
                 self._match_and_record(
                     run_id, portal_id, url, parent_url, doc, doc_hash,
                     keywords, exclusions, store_snippets, stats,
+                    downgrade_public_context=downgrade_public_context,
                 )
         if not any(d.warning in {"parse_error", "unsupported_no_converter", "unsupported_archive", "archive_encrypted", "archive_limit_exceeded", "needs_ocr"} for d in docs):
             self._verify_open_findings_for_docs(
                 portal_id, url, docs, keywords, exclusions, stats,
+                downgrade_public_context=downgrade_public_context,
             )
 
     def _verify_open_findings_for_docs(
@@ -734,6 +991,7 @@ class ScanRunner:
         keywords: list[KeywordRule],
         exclusions: list[ExclusionRule],
         stats: _PortalStats,
+        downgrade_public_context: bool = True,
     ) -> None:
         open_rows = [
             f for f in self.db.list_open_findings_for_portal(portal_id)
@@ -744,7 +1002,14 @@ class ScanRunner:
         matched_ids: set[int] = set()
         for d in docs:
             if d.text:
-                for m in match_document(d.text, d.source_type, keywords, exclusions, store_snippets=False):
+                for m in match_document(
+                    d.text,
+                    d.source_type,
+                    keywords,
+                    exclusions,
+                    store_snippets=False,
+                    downgrade_public_context=downgrade_public_context,
+                ):
                     matched_ids.add(m.keyword_id)
         ts = utc_now_iso()
         for row in open_rows:
@@ -764,8 +1029,16 @@ class ScanRunner:
         exclusions: list[ExclusionRule],
         store_snippets: bool,
         stats: _PortalStats,
+        downgrade_public_context: bool = True,
     ) -> None:
-        matches = match_document(doc.text, doc.source_type, keywords, exclusions, store_snippets=store_snippets)
+        matches = match_document(
+            doc.text,
+            doc.source_type,
+            keywords,
+            exclusions,
+            store_snippets=store_snippets,
+            downgrade_public_context=downgrade_public_context,
+        )
         for m in matches:
             inserted = self.db.record_finding(
                 {
@@ -797,6 +1070,8 @@ class ScanRunner:
         max_zip_files: int,
         checked_urls: set[str],
         stats: _PortalStats,
+        active_ocr: OcrProvider | None = None,
+        downgrade_public_context: bool = True,
     ) -> None:
         open_findings = self.db.list_open_findings_for_portal(portal_id)
         by_url: dict[str, list[dict[str, Any]]] = {}
@@ -805,6 +1080,7 @@ class ScanRunner:
                 continue
             by_url.setdefault(str(f["url"]), []).append(f)
 
+        ocr_to_use = active_ocr if active_ocr is not None else self.ocr_provider
         for url, rows in by_url.items():
             if url in checked_urls:
                 continue
@@ -827,12 +1103,19 @@ class ScanRunner:
                         kind,
                         max_zip_uncompressed_mb=max_zip_mb,
                         max_zip_files=max_zip_files,
-                        ocr_provider=self.ocr_provider,
+                        ocr_provider=ocr_to_use,
                     )
                 matched_ids: set[int] = set()
                 for d in docs:
                     if d.text:
-                        for m in match_document(d.text, d.source_type, keywords, exclusions, store_snippets=False):
+                        for m in match_document(
+                            d.text,
+                            d.source_type,
+                            keywords,
+                            exclusions,
+                            store_snippets=False,
+                            downgrade_public_context=downgrade_public_context,
+                        ):
                             matched_ids.add(m.keyword_id)
                 ts = utc_now_iso()
                 for row in rows:

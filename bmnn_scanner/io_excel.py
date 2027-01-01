@@ -323,51 +323,40 @@ def write_templates(templates_dir: Path) -> None:
     wb_p.save(tdir / "portals_example.xlsx")
     wb_p.close()
 
+    from bmnn_scanner.rule_pack import DEFAULT_BMNN_EXCLUSIONS, DEFAULT_BMNN_RULES
+
     wb_k = openpyxl.Workbook()
     ws_k = wb_k.active
     ws_k.title = "Tu_khoa"
     ws_k.append(_KEYWORD_HEADERS)
-    example_keywords = [
-        ["BM-01", "Nhãn Tuyệt mật (minh họa)", "TUYỆT MẬT", "exact", "high", 1, 0, "all", 1, "Ví dụ theo Luật Bảo vệ BMNN"],
-        ["BM-02", "Nhãn Tối mật (minh họa)", "TỐI MẬT", "exact", "high", 1, 0, "all", 1, "Ví dụ theo Luật Bảo vệ BMNN"],
-        ["BM-03", "Nhãn Mật (minh họa)", "MẬT", "exact", "medium", 1, 0, "all", 1, "Dùng chế độ exact để giảm báo nhầm"],
-        ["BM-04", "Cụm từ bí mật nhà nước (minh họa)", "bí mật nhà nước", "phrase", "low", 0, 0, "all", 1, "Kết hợp ngoại lệ bên sheet Ngoai_le"],
-        ["BM-05", "Lưu hành nội bộ", "lưu hành nội bộ", "phrase", "high", 0, 0, "all", 1, "Dấu hiệu văn bản hạn chế phổ biến"],
-        ["BM-06", "Không phổ biến", "không phổ biến", "phrase", "medium", 0, 0, "all", 1, "Dấu hiệu văn bản hạn chế công khai"],
-        ["BM-07", "Tài liệu nội bộ", "tài liệu nội bộ", "phrase", "medium", 0, 0, "all", 1, "Cần kiểm tra quyền đăng tải"],
-        ["BM-08", "Từ khóa cao điểm", "cao điểm", "phrase", "medium", 0, 0, "all", 1, "Theo dõi đợt cao điểm/kế hoạch"],
-        ["BM-09", "Từ khóa trấn áp", "trấn áp", "phrase", "medium", 0, 0, "all", 1, "Theo dõi kế hoạch/đợt trấn áp"],
-        ["BM-10", "Từ khóa phòng thủ", "phòng thủ", "phrase", "medium", 1, 0, "all", 1, "Theo dõi phương án/diễn tập phòng thủ (có dấu để tránh báo nhầm 'phong thư')"],
-        [
-            "BM-11",
-            "Tổ hợp văn bản/kế hoạch + từ khóa trọng tâm",
-            r"(?<!\w)(?:kế hoạch|phương án|công văn|chỉ thị|điện mật)(?!\w).{0,60}(?<!\w)(?:cao điểm|trấn áp|phòng thủ|lưu hành nội bộ|không phổ biến|tài liệu nội bộ|mật|tối mật|tuyệt mật)(?!\w)",
-            "regex",
-            "high",
-            1,
-            0,
-            "all",
-            1,
-            "Ưu tiên cao khi xuất hiện chung trong câu/tiêu đề (có ranh giới từ và dấu tiếng Việt)",
-        ],
-    ]
-    for row in example_keywords:
-        ws_k.append(row)
+    for r in DEFAULT_BMNN_RULES:
+        ws_k.append(
+            [
+                r["rule_code"],
+                r["label"],
+                r["pattern"],
+                r["match_type"],
+                r["severity"],
+                int(bool(r["accent_sensitive"])),
+                int(bool(r["case_sensitive"])),
+                r["target_scope"],
+                int(bool(r["enabled"])),
+                r["note"],
+            ]
+        )
 
     ws_e = wb_k.create_sheet("Ngoai_le")
     ws_e.append(_EXCLUSION_HEADERS)
-    example_exclusions = [
-        ["Luật Bảo vệ bí mật nhà nước", "", 0, 1, "Bỏ qua khi bài viết chỉ nhắc tên Luật"],
-        ["Nghị định quy định chi tiết Luật Bảo vệ bí mật nhà nước", "", 0, 1, "Bỏ qua văn bản tuyên truyền pháp luật"],
-        ["mật khẩu", "", 0, 1, "Tránh báo nhầm từ phổ thông"],
-        ["bảo mật", "", 0, 1, "Tránh báo nhầm từ phổ thông"],
-        ["chính sách bảo mật", "", 0, 1, "Tránh báo nhầm chân trang"],
-        ["mật độ", "", 0, 1, "Tránh báo nhầm từ ghép"],
-        ["mật thiết", "", 0, 1, "Tránh báo nhầm từ ghép"],
-        ["mật ong", "", 0, 1, "Tránh báo nhầm từ ghép"],
-    ]
-    for row in example_exclusions:
-        ws_e.append(row)
+    for e in DEFAULT_BMNN_EXCLUSIONS:
+        ws_e.append(
+            [
+                e["phrase"],
+                e.get("keyword_rule_code", ""),
+                int(bool(e["is_regex"])),
+                int(bool(e["enabled"])),
+                e["note"],
+            ]
+        )
 
     wb_k.save(tdir / "keywords_example.xlsx")
     wb_k.close()

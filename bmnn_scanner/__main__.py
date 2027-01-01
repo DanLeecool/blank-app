@@ -9,9 +9,11 @@ from typing import Sequence
 
 from bmnn_scanner.config import get_paths, load_secrets
 from bmnn_scanner.db import Database, ScanAlreadyRunningError
+from bmnn_scanner.extractors import TesseractOcrProvider, is_ocr_available
 from bmnn_scanner.io_excel import import_keywords_excel, import_portals_excel, write_templates
 from bmnn_scanner.notifier import send_test_notification
 from bmnn_scanner.reports import export_reports
+from bmnn_scanner.rule_pack import seed_bmnn_rule_pack
 from bmnn_scanner.runner import ProgressEvent, ScanRunner
 
 
@@ -20,12 +22,18 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("init", help="Khởi tạo SQLite DB và tạo file Excel mẫu trong templates/")
+    sub.add_parser("seed-bmnn-rules", help="Nạp/cập nhật bộ 24 quy tắc chuẩn từ 33 danh mục BMNN (2026-2027)")
 
     scan_p = sub.add_parser("scan", help="Chạy rà soát cổng thông tin")
     scan_p.add_argument("--mode", choices=["incremental", "deep"], default="incremental")
     scan_p.add_argument("--portal-id", type=int, default=None)
     scan_p.add_argument("--force-rescan", action="store_true")
+    scan_p.add_argument("--ocr", action="store_true", help="Bật OCR tiếng Việt (Tesseract) cho PDF scan trong đợt này")
     scan_p.add_argument("--no-notify", action="store_true")
+
+    ocr_p = sub.add_parser("ocr-backlog", help="Chạy OCR tiếng Việt cho toàn bộ PDF scan đang chờ (needs_ocr)")
+    ocr_p.add_argument("--portal-id", type=int, default=None)
+    ocr_p.add_argument("--max-pages", type=int, default=None, help="Số trang tối đa OCR mỗi tệp PDF")
 
     ip = sub.add_parser("import-portals", help="Import/upsert danh sách cổng từ Excel")
     ip.add_argument("path", help="Đường dẫn file .xlsx")
@@ -54,6 +62,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     db.init()
+    if args.command == "seed-bmnn-rules":
+        stats = seed_bmnn_rule_pack(db)
+        write_templates(paths.templates_dir)
+        print(f"Đã nạp bộ quy tắc 33 danh mục BMNN: {stats}")
+        return 0
+
     if args.command == "import-portals":
         stats = import_portals_excel(db, Path(args.path))
         print(f"Import cổng hoàn tất: {stats}")
@@ -88,12 +102,55 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Đã gửi kiểm tra thông báo thành công (hoặc chưa cấu hình kênh gửi).")
         return 0
 
-    if args.command == "scan":
+    if args.command == "ocr-backlog":
+        if not is_ocr_available():
+            print("Thiếu công cụ OCR (tesseract và/hoặc pdftoppm chưa được cài đặt).", file=sys.stderr)
+            return 1
+        settings = db.get_settings()
+        max_pages = int(args.max_pages) if args.max_pages is not None else int(settings.get("ocr_max_pages", "5") or 5)
+        ocr_prov = TesseractOcrProvider(lang=settings.get("ocr_lang", "vie"), max_pages=max_pages)
         runner = ScanRunner(
             db=db,
             reports_dir=paths.reports_dir,
             lock_path=paths.lock_path,
             secrets=secrets,
+            ocr_provider=ocr_prov,
+        )
+        portal_ids = [args.portal_id] if args.portal_id is not None else None
+
+        def _on_ocr_progress(ev: ProgressEvent) -> None:
+            print(f"[{ev.done_portals}/{ev.total_portals}] {ev.message}")
+
+        try:
+            res = runner.ocr_pending_pdfs(portal_ids=portal_ids, triggered_by="cli", progress_cb=_on_ocr_progress)
+        except ScanAlreadyRunningError as exc:
+            print(f"Không thể chạy vì đang có phiên quét khác: {exc}", file=sys.stderr)
+            return 2
+
+        print(
+            f"Hoàn tất OCR backlog (đợt #{res.get('run_id', 0)}): "
+            f"tổng={res['processed']}, thành công={res['ocr_succeeded']}, "
+            f"không đọc được={res['ocr_failed']}, cảnh báo mới={res['findings_new']}"
+        )
+        return 0
+
+    if args.command == "scan":
+        ocr_prov = None
+        if getattr(args, "ocr", False):
+            settings = db.get_settings()
+            if is_ocr_available():
+                ocr_prov = TesseractOcrProvider(
+                    lang=settings.get("ocr_lang", "vie"),
+                    max_pages=int(settings.get("ocr_max_pages", "5") or 5),
+                )
+            else:
+                print("[cảnh báo] Đã chọn --ocr nhưng hệ thống chưa cài tesseract/pdftoppm.", file=sys.stderr)
+        runner = ScanRunner(
+            db=db,
+            reports_dir=paths.reports_dir,
+            lock_path=paths.lock_path,
+            secrets=secrets,
+            ocr_provider=ocr_prov,
         )
         portal_ids = [args.portal_id] if args.portal_id is not None else None
 

@@ -8,12 +8,16 @@ Công cụ chạy **nội bộ trên máy tính cá nhân** (Windows / Linux, 1 
 
 - Quét **HTML** và **file đính kèm có sẵn chữ**: `.pdf` (đọc cả metadata và phát hiện trang scan lẻ trong PDF nhiều trang), `.docx` (gồm header/footer trang đầu & chẵn, bảng lồng, **text box trôi `w:txbxContent`** và metadata), `.doc` (qua LibreOffice headless profile cô lập hoặc `antiword` nếu có), `.xlsx`, `.xls`, và giải nén an toàn `.zip` (chống Zip Slip / Zip Bomb, tối đa 50 MB / 30 file, bỏ qua `.zip` có mật khẩu).
 - Phát hiện và khử trùng các mục **cần kiểm tra thủ công** (`unparsed_items`): PDF scan ít chữ (`needs_ocr`), `.rar`, `.doc` thiếu converter, file vượt dung lượng, trang SPA render JS, lỗi HTTP/TLS.
-- Thiết kế mở sẵn giao diện `OcrProvider` trong `bmnn_scanner/extractors/base.py` để gắn OCR tiếng Việt (Tesseract/PaddleOCR) ở phiên bản sau.
-- So khớp tiếng Việt chuẩn `NFC`, tách rõ `exact` (đứng độc lập — giảm báo nhầm nhãn `"MẬT"`), `phrase`, và `regex`; hỗ trợ không phân biệt dấu (`đ`/`d`) và **ngoại lệ cục bộ ±80 ký tự**. Bộ mẫu [keywords_example.xlsx](templates/keywords_example.xlsx) đi kèm các quy tắc ưu tiên cao (`TUYỆT MẬT`, `TỐI MẬT`, `MẬT`, `lưu hành nội bộ`, `cao điểm`, `trấn áp`, `phòng thủ`, và tổ hợp regex `BM-11`).
-- Hai chế độ quét: **định kỳ (`incremental`)** kiểm tra `base_url` trước rồi mới đọc `seed_paths`/sitemap/RSS, giữ dấu `/` khi server redirect (tránh vòng lặp `Too many redirects`), giới hạn tổng số request mỗi cổng, kiểm tra lại cảnh báo đang mở (gắn cờ *"Nghi đã gỡ — chờ xác nhận"* khi trả `404`/`410` hoặc sửa nội dung tại chỗ `200 OK`), và **quét sâu (`deep`)**, kèm cờ `--force-rescan`.
-- Xuất báo cáo cục bộ **Excel (`.xlsx`, 4 sheet, chống formula injection)** và **HTML offline tự chứa (chống XSS)**; tự dọn báo cáo cũ theo `report_retention_days` (mặc định `90` ngày, `0` = không xóa).
+- **OCR tiếng Việt tích hợp sẵn (`TesseractOcrProvider`)** cho PDF scan ảnh và PDF hỗn hợp: tăng cường tương phản kênh màu `min(R,G,B)` để giữ sắc nét **dấu đỏ chỉ độ mật** (`TUYỆT MẬT`, `TỐI MẬT`, `MẬT`, `BẢN IN VĂN BẢN ĐIỆN TỬ BMNN`) trên nền giấy trắng, đồng thời đọc cả **trang đầu và 2 trang cuối** của PDF nhiều trang để không bỏ sót dòng *"Lưu hành nội bộ / Không phổ biến trên các phương tiện thông tin đại chúng"* ở khu vực ký tên và phụ lục.
+- **Bộ 24 quy tắc chuẩn từ 33 danh mục BMNN công khai (cập nhật 2026–2027 theo Luật Bảo vệ BMNN số `117/2025/QH15` và `QĐ 54/2026/QĐ-TTg`):**
+  - *Tầng 1 (`BM-01`..`BM-14`):* Mẫu dấu cũ & mới 2026 (`BẢN SAO BMNN`, `BẢN IN VĂN BẢN ĐIỆN TỬ BMNN`, `THỜI HẠN BẢO VỆ BMNN`, `TÀI LIỆU THU HỒI`), khuyến cáo cấm phổ biến báo chí/Internet, số ký hiệu văn bản đuôi mật (`.../CV-M`, `.../KH-M`, `.../ĐM`).
+  - *Tầng 2 (`BM-15`..`BM-24`):* Luật tổ hợp ngữ cảnh 2 vế theo **8 trục nội dung cốt lõi** (Đảng/BCĐ 35, Tổ chức cán bộ & BVCTNB, lộ danh tính người tố cáo, thanh tra/kiểm toán/tố tụng đặc biệt, tác chiến phòng thủ/điểm nóng ANTT, bản vẽ kỹ thuật trụ sở/kho trọng yếu, tài chính QP-AN/dự trữ/tranh chấp quốc tế, bản đồ nguyên thủy/KH&CN chiến lược, đề thi chưa công khai, y tế/cốt cán tôn giáo–dân tộc).
+  - *Tầng 4 (Lọc ngữ cảnh công khai):* Tự động hạ mức ưu tiên (không bỏ qua) đối với trang tuyên truyền/tập huấn Luật Bảo vệ BMNN, quy chế quản lý văn bản mật công khai hoặc chuyên mục lấy ý kiến góp ý dự thảo VBQPPL, trong khi giữ nguyên mức **Cao** cho số ký hiệu mật (`BM-14`) và thông tin người tố cáo (`BM-17`).
+- So khớp tiếng Việt chuẩn `NFC`, tách rõ `exact` (đứng độc lập — giảm báo nhầm nhãn `"MẬT"`), `phrase`, và `regex`; hỗ trợ không phân biệt dấu (`đ`/`d`) và **ngoại lệ cục bộ ±80 ký tự**. Bộ mẫu [keywords_example.xlsx](templates/keywords_example.xlsx) và lệnh `seed-bmnn-rules` luôn đồng bộ với `bmnn_scanner/rule_pack.py`.
+- Hai chế độ quét: **định kỳ (`incremental`)** ưu tiên link văn bản/tệp đính kèm theo hàng đợi ưu tiên, kiểm tra `base_url` trước rồi mới đọc `seed_paths`/sitemap/RSS, hỗ trợ fallback Chrome headless cho trang SPA (`enable_js_render_fallback`), kiểm tra lại cảnh báo đang mở (gắn cờ *"Nghi đã gỡ — chờ xác nhận"* khi trả `404`/`410` hoặc sửa nội dung tại chỗ `200 OK`), và **quét sâu (`deep`)**, kèm cờ `--force-rescan` và `--ocr`.
+- Xuất báo cáo cục bộ **Excel (`.xlsx`, chống formula injection)** và **HTML offline tự chứa (chống XSS)**; tự dọn báo cáo cũ theo `report_retention_days` (mặc định `90` ngày, `0` = không xóa).
 - Tùy chọn gửi cảnh báo nhanh qua **Email SMTP / Telegram Bot** (mặc định tắt): **kèm URL gốc** (`notify_include_url = true`), **ẩn từ khóa gốc** (`notify_redact_keyword = true`), **không bao giờ** gửi trích đoạn (`snippet`) hay file báo cáo đính kèm.
-- Giao diện web cục bộ **Streamlit** (`127.0.0.1`) + **CLI** dùng chung khóa `data/.scan.lock` (tự thu hồi lock cũ/PID chết).
+- Giao diện web cục bộ **Streamlit dạng bảng tính Google Sheets** (`127.0.0.1`) + **CLI** dùng chung khóa `data/.scan.lock` (tự thu hồi lock cũ/PID chết).
 
 ## 1. Cài đặt
 
@@ -26,8 +30,12 @@ source .venv/bin/activate
 
 pip install -r requirements.txt
 python -m bmnn_scanner init
+python -m bmnn_scanner seed-bmnn-rules
 ```
 
+- **Hỗ trợ OCR tiếng Việt cho PDF scan (khuyến nghị):**
+  - Linux (Ubuntu/Debian): `sudo apt-get install -y tesseract-ocr tesseract-ocr-vie poppler-utils`
+  - Windows: cài **Tesseract OCR** (chọn gói ngôn ngữ `Vietnamese / vie`) và **Poppler** (`pdftoppm` trong `PATH`). Sau đó bật *"Bật OCR tiếng Việt (Tesseract)"* trong tab Cài đặt hoặc truyền cờ `--ocr`.
 - **Hỗ trợ đọc file `.doc` cũ (tùy chọn):** Cài **LibreOffice** (`soffice`) trên Windows hoặc Linux (trên Linux có thể dùng `sudo apt-get install libreoffice` hoặc `antiword`). Nếu chưa cài, file `.doc` vẫn được ghi vào tab *Cần kiểm tra thủ công* để rà soát tay.
 - **Vị trí mạng:** Nên chạy trên máy/VPS tại Việt Nam để tránh các cổng `.gov.vn` chặn hoặc bóp băng thông IP nước ngoài.
 
@@ -48,13 +56,13 @@ Mật khẩu/token **chỉ đọc từ `.env` hoặc biến môi trường**, kh
 streamlit run app.py --server.address 127.0.0.1
 ```
 
-Trên giao diện có 6 mục:
-1. **Tổng quan:** KPI và lịch sử các đợt quét.
-2. **Cảnh báo & Xử lý:** Lọc, cập nhật trạng thái (`Mới` → `Đang xác minh` → `Báo nhầm` / `Đã gỡ`), ghi chú, tải báo cáo Excel/HTML.
-3. **Cần kiểm tra thủ công:** Duyệt PDF scan và file lỗi đã khử trùng.
+Trên giao diện dạng bảng tính có các sheet chính:
+1. **Ma trận 104+ Cổng × Đợt quét:** Tổng quan trạng thái từng cổng qua từng đợt rà soát, lọc theo nhóm cổng (Sở/Ban/ngành, Xã/Phường, Đảng/MTTQ/Đoàn thể...), xuất Excel ma trận.
+2. **Cảnh báo & Xử lý:** Lọc theo mức độ/trạng thái/cổng, mở link trực tiếp, cập nhật trạng thái (`Mới` → `Đang xác minh` → `Báo nhầm` / `Đã gỡ`), tải báo cáo Excel/HTML.
+3. **Cần kiểm tra thủ công:** Duyệt PDF scan chưa OCR và file lỗi đã khử trùng.
 4. **Danh sách cổng:** Thêm/sửa/bật/tắt, cấu hình `verify_tls`/`seed_paths`/`allowed_asset_domains`, Import/Export Excel (`upsert` theo `base_url`).
-5. **Bộ từ khóa & Ngoại lệ:** Quản lý quy tắc, **dán văn bản để thử nghiệm nhanh**, Import/Export Excel (`upsert` theo `rule_code`).
-6. **Chạy rà soát & Cài đặt:** Chạy quét trực tiếp, bật/tắt thông báo và các cờ bảo mật (`store_snippets`, `notify_include_url`, `notify_redact_keyword`, `report_retention_days`), nút gửi thử thông báo.
+5. **Bộ từ khóa & Ngoại lệ:** Nút 1-chạm nạp bộ **24 quy tắc 33 danh mục BMNN**, dán văn bản để thử nghiệm nhanh, Import/Export Excel (`upsert` theo `rule_code`).
+6. **Chạy rà soát & Cài đặt:** Chạy quét trực tiếp, nút **chạy OCR cho toàn bộ PDF scan tồn đọng**, bật/tắt OCR tiếng Việt, Tầng 4 hạ mức ngữ cảnh công khai, Chrome headless SPA, thông báo Email/Telegram.
 
 ## 4. Đặt lịch tự động 1 lần/tuần
 
@@ -75,10 +83,12 @@ crontab -e
 
 ```bash
 python -m bmnn_scanner init
+python -m bmnn_scanner seed-bmnn-rules
 python -m bmnn_scanner import-portals templates/portals_example.xlsx
 python -m bmnn_scanner import-keywords templates/keywords_example.xlsx
-python -m bmnn_scanner scan --mode incremental
-python -m bmnn_scanner scan --mode deep --force-rescan
+python -m bmnn_scanner scan --mode incremental --ocr
+python -m bmnn_scanner ocr-backlog
+python -m bmnn_scanner scan --mode deep --force-rescan --ocr
 python -m bmnn_scanner export
 python -m bmnn_scanner test-notify
 ```

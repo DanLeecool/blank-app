@@ -166,15 +166,25 @@ def extract_content(
 
 
 from bmnn_scanner.extractors.chrome_render import find_chrome_binary, render_dom_with_chrome
+from bmnn_scanner.extractors.ocr import (
+    TesseractOcrProvider,
+    find_ocr_binaries,
+    is_ocr_available,
+    list_tesseract_langs,
+)
 
 __all__ = [
     "ExtractedDocument",
     "HtmlParseResult",
     "NullOcrProvider",
     "OcrProvider",
+    "TesseractOcrProvider",
     "detect_kind",
     "extract_content",
     "find_chrome_binary",
+    "find_ocr_binaries",
+    "is_ocr_available",
+    "list_tesseract_langs",
     "parse_html",
     "render_dom_with_chrome",
 ]

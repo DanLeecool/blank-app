@@ -45,11 +45,11 @@ def extract_pdf(
                 val = meta.get(key)
                 if val and str(val).strip():
                     meta_parts.append(str(val).strip())
-        scanned_pages = 0
-        for page in reader.pages:
+        scanned_page_nums: list[int] = []
+        for idx, page in enumerate(reader.pages, start=1):
             page_txt = (page.extract_text() or "").strip()
             if len(page_txt) < 10:
-                scanned_pages += 1
+                scanned_page_nums.append(idx)
             if page_txt:
                 chunks.append(page_txt)
         text = "\n".join(meta_parts + chunks)
@@ -67,8 +67,12 @@ def extract_pdf(
     if page_count > 0 and (body_len / page_count) < _MIN_CHARS_PER_PAGE:
         ocr_text = (provider.extract(content, "application/pdf") or "").strip()
         if ocr_text:
+            parts = list(meta_parts)
+            if body_len > 0:
+                parts.extend(chunks)
+            parts.append(ocr_text)
             return ExtractedDocument(
-                text="\n".join(meta_parts + [ocr_text]),
+                text="\n".join(parts),
                 title="",
                 source_type=source_type,
                 sub_path=sub_path,
@@ -84,7 +88,29 @@ def extract_pdf(
             detail=f"{body_len} chars across {page_count} page(s)",
         )
 
+    scanned_pages = len(scanned_page_nums)
     if page_count > 0 and scanned_pages > 0:
+        if hasattr(provider, "extract_pages"):
+            ocr_text = (provider.extract_pages(content, scanned_page_nums) or "").strip()  # type: ignore[attr-defined]
+        else:
+            ocr_text = (provider.extract(content, "application/pdf") or "").strip()
+        if ocr_text:
+            merged = "\n".join(p for p in [text, ocr_text] if p)
+            return ExtractedDocument(
+                text=merged,
+                title="",
+                source_type=source_type,
+                sub_path=sub_path,
+                needs_ocr=False,
+            )
+        if getattr(provider, "available", False) and body_len >= _MIN_CHARS_PER_PAGE:
+            return ExtractedDocument(
+                text=text,
+                title="",
+                source_type=source_type,
+                sub_path=sub_path,
+                needs_ocr=False,
+            )
         return ExtractedDocument(
             text=text,
             title="",

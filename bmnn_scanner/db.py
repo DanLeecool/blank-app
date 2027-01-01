@@ -35,6 +35,10 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "smtp_to": "",
     "telegram_chat_id": "",
     "enable_js_render_fallback": "false",
+    "enable_ocr_fallback": "false",
+    "ocr_lang": "vie",
+    "ocr_max_pages": "6",
+    "downgrade_public_context": "true",
 }
 
 _FORBIDDEN_SETTING_KEYS = {
@@ -1009,6 +1013,36 @@ class Database:
                 "UPDATE unparsed_items SET status = ?, reviewer_note = ? WHERE id = ?",
                 (status, reviewer_note, item_id),
             )
+
+    def has_open_unparsed(self, portal_id: int, url: str, reason: str) -> bool:
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM unparsed_items
+                WHERE portal_id = ? AND url = ? AND reason = ? AND status = 'new'
+                LIMIT 1
+                """,
+                (int(portal_id), str(url), str(reason)),
+            ).fetchone()
+            return row is not None
+
+    def resolve_unparsed_item(
+        self,
+        portal_id: int,
+        url: str,
+        reason: str,
+        reviewer_note: str = "",
+    ) -> bool:
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(
+                """
+                UPDATE unparsed_items
+                SET status = 'checked', reviewer_note = ?, last_seen_at = ?
+                WHERE portal_id = ? AND url = ? AND reason = ? AND status = 'new'
+                """,
+                (str(reviewer_note), utc_now_iso(), int(portal_id), str(url), str(reason)),
+            )
+            return cur.rowcount > 0
 
     def update_portal_note(self, portal_id: int, note: str) -> None:
         with self._lock, self._conn() as conn:

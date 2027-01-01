@@ -11,7 +11,12 @@ import streamlit as st
 
 from bmnn_scanner.config import get_paths, load_secrets
 from bmnn_scanner.db import Database, ScanAlreadyRunningError
-from bmnn_scanner.extractors import find_chrome_binary
+from bmnn_scanner.extractors import (
+    TesseractOcrProvider,
+    find_chrome_binary,
+    is_ocr_available,
+    list_tesseract_langs,
+)
 from bmnn_scanner.io_excel import (
     export_keywords_excel,
     export_portals_excel,
@@ -21,6 +26,7 @@ from bmnn_scanner.io_excel import (
 from bmnn_scanner.matcher import ExclusionRule, KeywordRule, match_document, validate_regex
 from bmnn_scanner.notifier import send_test_notification
 from bmnn_scanner.reports import export_matrix_excel, export_reports
+from bmnn_scanner.rule_pack import seed_bmnn_rule_pack
 from bmnn_scanner.runner import ProgressEvent, ScanRunner
 
 _SEVERITY_LABELS = {"high": "Cao", "medium": "Trung bình", "low": "Thấp"}
@@ -872,7 +878,7 @@ def _render_portals_sheet(db: Database) -> None:
 
 
 def _render_keywords_sheet(db: Database) -> None:
-    imp_col, exp_col = st.columns(2)
+    imp_col, exp_col, seed_col = st.columns([2, 1.4, 1.8])
     uploaded = imp_col.file_uploader("Import Excel từ khóa & ngoại lệ (upsert theo rule_code)", type=["xlsx"], key="imp_kw")
     if uploaded is not None and imp_col.button("Thực hiện Import từ khóa"):
         with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tf:
@@ -897,6 +903,14 @@ def _render_keywords_sheet(db: Database) -> None:
         )
     finally:
         exp_path.unlink(missing_ok=True)
+
+    if seed_col.button("📚 Nạp bộ 24 quy tắc 33 danh mục BMNN", key="seed_bmnn_pack_btn"):
+        res = seed_bmnn_rule_pack(db)
+        st.success(
+            f"Đã nạp bộ quy tắc chuẩn 33 danh mục BMNN (2026–2027): "
+            f"+{res['keywords_inserted']} mới, {res['keywords_updated']} cập nhật, {res['exclusions_upserted']} ngoại lệ."
+        )
+        st.rerun()
 
     # Quick live tester (keeps stable keys for smoke test)
     st.markdown("##### Thử nghiệm nhanh trên văn bản dán tay")
@@ -1089,12 +1103,46 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
     st.markdown("##### Cài đặt vận hành & Cảnh báo (không lưu mật khẩu/token trong SQLite)")
     s = db.get_settings()
     chrome_bin = find_chrome_binary()
+    ocr_ok = is_ocr_available()
+    ocr_langs = sorted(list_tesseract_langs()) if ocr_ok else []
+    pending_ocr_cnt = len(db.list_unparsed_items(status="new", reason="needs_ocr"))
     st.caption(
-        f"Trạng thái bí mật từ `.env`: "
+        f"Trạng thái hệ thống: "
         f"SMTP_PASSWORD={'Đã nạp' if secrets.smtp_password else 'Chưa nạp'} | "
         f"TELEGRAM_BOT_TOKEN={'Đã nạp' if secrets.telegram_bot_token else 'Chưa nạp'} | "
-        f"Chrome headless={'Sẵn sàng' if chrome_bin else 'Chưa cài đặt'}"
+        f"Chrome headless={'Sẵn sàng' if chrome_bin else 'Chưa cài đặt'} | "
+        f"OCR Tiếng Việt={'Sẵn sàng (' + ','.join(ocr_langs) + ')' if ocr_ok else 'Chưa cài đặt'}"
     )
+    if pending_ocr_cnt > 0 and ocr_ok:
+        if st.button(
+            f"📷 Chạy OCR tiếng Việt cho {pending_ocr_cnt} PDF scan đang chờ",
+            key="run_ocr_backlog_btn",
+        ):
+            pbar = st.progress(0.0, text="Đang chạy OCR cho PDF scan...")
+            runner = ScanRunner(
+                db=db,
+                reports_dir=paths.reports_dir,
+                lock_path=paths.lock_path,
+                secrets=secrets,
+                ocr_provider=TesseractOcrProvider(
+                    lang=s.get("ocr_lang", "vie"),
+                    max_pages=int(s.get("ocr_max_pages", "5") or 5),
+                ),
+            )
+
+            def _on_ocr_ev(ev: ProgressEvent) -> None:
+                pbar.progress(min(1.0, ev.done_portals / max(1, ev.total_portals)), text=ev.message)
+
+            try:
+                res = runner.ocr_pending_pdfs(triggered_by="ui", progress_cb=_on_ocr_ev)
+                st.success(
+                    f"OCR xong (đợt #{res['run_id']}): đọc được {res['ocr_succeeded']}/{res['processed']} PDF, "
+                    f"+{res['findings_new']} cảnh báo mới."
+                )
+                st.rerun()
+            except ScanAlreadyRunningError as exc:
+                st.warning(f"Đang có phiên quét khác chạy: {exc}")
+
     with st.form("settings_form"):
         c1, c2, c3 = st.columns(3)
         timeout = c1.number_input("Timeout (giây)", min_value=5, max_value=120, value=int(s["request_timeout_sec"]))
@@ -1104,6 +1152,22 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
         zip_mb = c4.number_input("ZIP giải nén tối đa (MB)", min_value=1, max_value=500, value=int(s["max_zip_uncompressed_mb"]))
         zip_files = c5.number_input("Số file tối đa trong ZIP", min_value=1, max_value=500, value=int(s["max_zip_files"]))
         retention = c6.number_input("Tự xóa báo cáo sau (ngày, 0=tắt)", min_value=0, max_value=3650, value=int(s["report_retention_days"]))
+
+        o1, o2, o3 = st.columns([2, 1.5, 1])
+        ocr_fallback = o1.checkbox(
+            "Bật OCR tiếng Việt (Tesseract) đọc PDF scan & dấu đỏ",
+            value=s.get("enable_ocr_fallback", "false").lower() == "true",
+        )
+        downgrade_ctx = o2.checkbox(
+            "Tầng 4: Hạ mức bài tuyên truyền BMNN / góp ý dự thảo",
+            value=s.get("downgrade_public_context", "true").lower() == "true",
+        )
+        ocr_max_pages = o3.number_input(
+            "Số trang OCR tối đa/PDF",
+            min_value=1,
+            max_value=50,
+            value=int(s.get("ocr_max_pages", "5") or 5),
+        )
 
         store_snippets = st.checkbox("Lưu trích đoạn ngắn (~120 ký tự) trong báo cáo cục bộ", value=s["store_snippets"].lower() == "true")
         js_fallback = st.checkbox(
@@ -1134,6 +1198,9 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
                     "max_zip_uncompressed_mb": str(int(zip_mb)),
                     "max_zip_files": str(int(zip_files)),
                     "report_retention_days": str(int(retention)),
+                    "enable_ocr_fallback": "true" if ocr_fallback else "false",
+                    "ocr_max_pages": str(int(ocr_max_pages)),
+                    "downgrade_public_context": "true" if downgrade_ctx else "false",
                     "store_snippets": "true" if store_snippets else "false",
                     "enable_js_render_fallback": "true" if js_fallback else "false",
                     "notify_enabled": "true" if notify_enabled else "false",
