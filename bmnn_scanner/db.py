@@ -429,8 +429,8 @@ class Database:
                 INSERT INTO portals (
                     name, base_url, enabled, scan_mode_default,
                     incremental_max_pages, max_depth, max_pages, rate_limit_sec,
-                    verify_tls, allowed_asset_domains, seed_paths, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    verify_tls, allowed_asset_domains, seed_paths, note, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(data.get("name") or base_url).strip(),
@@ -444,6 +444,7 @@ class Database:
                     int(bool(data.get("verify_tls", True))),
                     self._json_list(data.get("allowed_asset_domains", [])),
                     self._json_list(data.get("seed_paths", [])),
+                    str(data.get("note", "")),
                     now,
                 ),
             )

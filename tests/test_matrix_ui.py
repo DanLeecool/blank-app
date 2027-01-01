@@ -57,7 +57,8 @@ def test_db_migration_adds_note_and_scan_run_portals(tmp_path: Path):
 def test_build_portal_run_matrix_historical_and_tracked(tmp_path: Path):
     db = Database(tmp_path / "data" / "scanner.db")
     db.init()
-    p1 = db.upsert_portal({"name": "Xã A", "base_url": "https://a.hungyen.gov.vn"})
+    p1 = db.upsert_portal({"name": "Xã A", "base_url": "https://a.hungyen.gov.vn", "note": "Cấp xã"})
+    assert db.get_portal(p1)["note"] == "Cấp xã"
     p2 = db.upsert_portal({"name": "Xã B", "base_url": "https://b.hungyen.gov.vn"})
     k_high = db.upsert_keyword({"rule_code": "BM-11", "label": "Combo", "pattern": "x", "match_type": "phrase", "severity": "high"})
     k_med = db.upsert_keyword({"rule_code": "BM-08", "label": "CD", "pattern": "y", "match_type": "phrase", "severity": "medium"})
