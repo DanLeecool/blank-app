@@ -337,18 +337,18 @@ def write_templates(templates_dir: Path) -> None:
         ["BM-07", "Tài liệu nội bộ", "tài liệu nội bộ", "phrase", "medium", 0, 0, "all", 1, "Cần kiểm tra quyền đăng tải"],
         ["BM-08", "Từ khóa cao điểm", "cao điểm", "phrase", "medium", 0, 0, "all", 1, "Theo dõi đợt cao điểm/kế hoạch"],
         ["BM-09", "Từ khóa trấn áp", "trấn áp", "phrase", "medium", 0, 0, "all", 1, "Theo dõi kế hoạch/đợt trấn áp"],
-        ["BM-10", "Từ khóa phòng thủ", "phòng thủ", "phrase", "medium", 0, 0, "all", 1, "Theo dõi phương án/diễn tập phòng thủ"],
+        ["BM-10", "Từ khóa phòng thủ", "phòng thủ", "phrase", "medium", 1, 0, "all", 1, "Theo dõi phương án/diễn tập phòng thủ (có dấu để tránh báo nhầm 'phong thư')"],
         [
             "BM-11",
             "Tổ hợp văn bản/kế hoạch + từ khóa trọng tâm",
-            r"(kế hoạch|phương án|công văn|chỉ thị|điện mật).{0,60}(cao điểm|trấn áp|phòng thủ)",
+            r"(?<!\w)(?:kế hoạch|phương án|công văn|chỉ thị|điện mật)(?!\w).{0,60}(?<!\w)(?:cao điểm|trấn áp|phòng thủ|lưu hành nội bộ|không phổ biến|tài liệu nội bộ|mật|tối mật|tuyệt mật)(?!\w)",
             "regex",
             "high",
-            0,
+            1,
             0,
             "all",
             1,
-            "Ưu tiên cao khi xuất hiện chung trong câu/tiêu đề",
+            "Ưu tiên cao khi xuất hiện chung trong câu/tiêu đề (có ranh giới từ và dấu tiếng Việt)",
         ],
     ]
     for row in example_keywords:

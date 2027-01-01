@@ -34,6 +34,7 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "smtp_from": "",
     "smtp_to": "",
     "telegram_chat_id": "",
+    "enable_js_render_fallback": "false",
 }
 
 _FORBIDDEN_SETTING_KEYS = {
@@ -734,7 +735,61 @@ class Database:
 
     def record_finding(self, data: dict[str, Any]) -> bool:
         now = utc_now_iso()
+        portal_id = int(data["portal_id"])
+        url = str(data["url"])
+        keyword_id = int(data["keyword_id"])
+        content_hash = str(data["content_hash"])
         with self._lock, self._conn() as conn:
+            open_row = conn.execute(
+                """
+                SELECT id, content_hash FROM findings
+                WHERE portal_id = ? AND url = ? AND keyword_id = ?
+                  AND status IN ('new', 'investigating')
+                ORDER BY id DESC LIMIT 1
+                """,
+                (portal_id, url, keyword_id),
+            ).fetchone()
+            if open_row is not None:
+                open_id = int(open_row["id"])
+                clash = conn.execute(
+                    """
+                    SELECT id FROM findings
+                    WHERE portal_id = ? AND url = ? AND keyword_id = ? AND content_hash = ? AND id != ?
+                    LIMIT 1
+                    """,
+                    (portal_id, url, keyword_id, content_hash, open_id),
+                ).fetchone()
+                new_hash = str(open_row["content_hash"]) if clash is not None else content_hash
+                conn.execute(
+                    """
+                    UPDATE findings SET
+                        source_type = ?,
+                        parent_page_url = ?,
+                        page_title = ?,
+                        rule_code = ?,
+                        severity = ?,
+                        match_count = ?,
+                        snippet = ?,
+                        content_hash = ?,
+                        removed_detected_at = NULL,
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        str(data["source_type"]),
+                        str(data.get("parent_page_url", "")),
+                        str(data.get("page_title", "")),
+                        str(data["rule_code"]),
+                        str(data["severity"]),
+                        int(data.get("match_count", 1)),
+                        str(data.get("snippet", "")),
+                        new_hash,
+                        now,
+                        open_id,
+                    ),
+                )
+                return False
+
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO findings (
@@ -745,22 +800,68 @@ class Database:
                 """,
                 (
                     data.get("scan_run_id"),
-                    int(data["portal_id"]),
-                    str(data["url"]),
+                    portal_id,
+                    url,
                     str(data["source_type"]),
                     str(data.get("parent_page_url", "")),
                     str(data.get("page_title", "")),
-                    int(data["keyword_id"]),
+                    keyword_id,
                     str(data["rule_code"]),
                     str(data["severity"]),
                     int(data.get("match_count", 1)),
                     str(data.get("snippet", "")),
-                    str(data["content_hash"]),
+                    content_hash,
                     now,
                     now,
                 ),
             )
             return cur.rowcount == 1
+
+    def deduplicate_open_findings(self) -> int:
+        """Merge duplicate open findings sharing (portal_id, url, keyword_id), preserving notes/triage."""
+        removed = 0
+        with self._lock, self._conn() as conn:
+            groups = conn.execute(
+                """
+                SELECT portal_id, url, keyword_id
+                FROM findings
+                WHERE status IN ('new', 'investigating')
+                GROUP BY portal_id, url, keyword_id
+                HAVING COUNT(*) > 1
+                """
+            ).fetchall()
+            for g in groups:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM findings
+                    WHERE portal_id = ? AND url = ? AND keyword_id = ?
+                      AND status IN ('new', 'investigating')
+                    ORDER BY id DESC
+                    """,
+                    (g["portal_id"], g["url"], g["keyword_id"]),
+                ).fetchall()
+                keep = dict(rows[0])
+                extras = [dict(r) for r in rows[1:]]
+                best_status = (
+                    "investigating"
+                    if any(r["status"] == "investigating" for r in [keep, *extras])
+                    else keep["status"]
+                )
+                merged_notes = " | ".join(
+                    dict.fromkeys(
+                        str(r.get("reviewer_note") or "").strip()
+                        for r in [keep, *extras]
+                        if str(r.get("reviewer_note") or "").strip()
+                    )
+                )
+                conn.execute(
+                    "UPDATE findings SET status = ?, reviewer_note = ?, updated_at = ? WHERE id = ?",
+                    (best_status, merged_notes, utc_now_iso(), keep["id"]),
+                )
+                for ex in extras:
+                    conn.execute("DELETE FROM findings WHERE id = ?", (ex["id"],))
+                    removed += 1
+        return removed
 
     def list_findings(self, filters: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         filters = filters or {}

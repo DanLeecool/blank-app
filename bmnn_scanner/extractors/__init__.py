@@ -165,6 +165,8 @@ def extract_content(
     return []
 
 
+from bmnn_scanner.extractors.chrome_render import find_chrome_binary, render_dom_with_chrome
+
 __all__ = [
     "ExtractedDocument",
     "HtmlParseResult",
@@ -172,5 +174,7 @@ __all__ = [
     "OcrProvider",
     "detect_kind",
     "extract_content",
+    "find_chrome_binary",
     "parse_html",
+    "render_dom_with_chrome",
 ]

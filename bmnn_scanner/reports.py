@@ -58,6 +58,14 @@ def _is_http_url(url: str) -> bool:
         return False
 
 
+def _is_safe_hyperlink(url: str) -> bool:
+    if not url or not _is_http_url(url):
+        return False
+    if url[0] in ("=", "+", "-", "@", "\t", "\r", "\n"):
+        return False
+    return not any(ch in url for ch in ("\t", "\r", "\n"))
+
+
 def _style_header(ws, headers: list[str]) -> None:
     ws.append(headers)
     for col_idx in range(1, len(headers) + 1):
@@ -139,9 +147,9 @@ def _write_excel(
             _safe_excel_value(f.get("detected_at", "")),
         ]
         ws_f.append(vals)
-        if _is_http_url(url) and not url[0] in ("=", "+", "-", "@"):
+        if _is_safe_hyperlink(url):
             ws_f.cell(row=row_idx, column=10).hyperlink = url
-        if _is_http_url(parent) and parent and parent[0] not in ("=", "+", "-", "@"):
+        if _is_safe_hyperlink(parent):
             ws_f.cell(row=row_idx, column=11).hyperlink = parent
         fill = _SEVERITY_FILLS.get(f.get("severity", ""))
         if fill:
@@ -169,7 +177,7 @@ def _write_excel(
                 _safe_excel_value(u.get("reviewer_note", "")),
             ]
         )
-        if _is_http_url(url) and url[0] not in ("=", "+", "-", "@"):
+        if _is_safe_hyperlink(url):
             ws_u.cell(row=row_idx, column=5).hyperlink = url
 
     # Sheet 4: Chi_tiet_cong
@@ -475,7 +483,7 @@ def export_matrix_excel(
                     cell.fill = fill
             if col_idx in (1, 5, 6, 7, 8):
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-        if _is_http_url(url) and url[0] not in ("=", "+", "-", "@", "\t", "\r"):
+        if _is_safe_hyperlink(url):
             ws.cell(row=row_idx, column=3).hyperlink = url
 
     # Freeze STT, Portal Name, URL, and Header row (Google Sheets style)
@@ -519,7 +527,7 @@ def export_matrix_excel(
                 _safe_excel_value(f.get("reviewer_note", "")),
             ]
         )
-        if _is_http_url(url) and url[0] not in ("=", "+", "-", "@", "\t", "\r"):
+        if _is_safe_hyperlink(url):
             ws_open.cell(row=row_idx, column=8).hyperlink = url
 
     # Sheet 3: Lich_su_dot_quet

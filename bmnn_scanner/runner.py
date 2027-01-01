@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
+import re
 import sys
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from bmnn_scanner.config import EnvSecrets
 from bmnn_scanner.crawler import (
@@ -25,10 +27,101 @@ from bmnn_scanner.extractors import (
     detect_kind,
     extract_content,
     parse_html,
+    render_dom_with_chrome,
 )
-from bmnn_scanner.matcher import ExclusionRule, KeywordRule, match_document
+from bmnn_scanner.matcher import ExclusionRule, KeywordRule, fold_vietnamese, match_document
 from bmnn_scanner.notifier import send_notifications
 from bmnn_scanner.reports import export_reports, purge_old_reports
+
+_MAX_ASSETS_PER_PORTAL = 40
+
+_HIGH_PRIORITY_TERMS = (
+    "tuyet mat",
+    "toi mat",
+    "bi mat",
+    "noi bo",
+    "khong pho bien",
+    "cao diem",
+    "tran ap",
+    "phong thu",
+    "ke hoach",
+    "ke-hoach",
+    "phuong an",
+    "phuong-an",
+    "cong van",
+    "cong-van",
+    "chi thi",
+    "chi-thi",
+    "quyet dinh",
+    "quyet-dinh",
+    "van ban",
+    "van-ban",
+    "thong bao",
+    "thong-bao",
+    "du thao",
+    "du-thao",
+    "tai lieu",
+    "tai-lieu",
+    "dinh kem",
+    "an ninh",
+    "an-ninh",
+    "quoc phong",
+    "quoc-phong",
+    "cong bao",
+    "cong-bao",
+    "vbpq",
+    "download",
+    "filevanban",
+    "dien mat",
+)
+
+_BOILERPLATE_TERMS = (
+    "so-do-trang",
+    "so do trang",
+    "sitemap",
+    "gioi-thieu",
+    "gioi thieu",
+    "lich-su",
+    "lich su",
+    "di-tich",
+    "di tich",
+    "lien-he",
+    "lien he",
+    "hoi-dap",
+    "hoi dap",
+    "thu-vien-anh",
+    "hinh-anh",
+    "video",
+    "dang-nhap",
+    "login",
+    "register",
+    "tim-kiem",
+    "ban-do",
+    "so-do-to-chuc",
+    "chuc-nang-nhiem-vu",
+    "rss",
+)
+
+_ARTICLE_PATH_RE = re.compile(
+    r"(-c2\d+\.html|/bai-viet/|/article/|/chi-tiet|/tin-tuc|/chi-dao|/dieu-hanh|/hoat-dong|/phap-luat|openform|openview|detail)",
+    re.IGNORECASE,
+)
+
+
+def score_page_link(url: str, anchor_text: str = "") -> int:
+    """Return crawl priority tier (0=BMNN/doc signal, 1=article/news, 2=normal, 3=boilerplate)."""
+    parts = urlsplit(url)
+    path_q = fold_vietnamese(f"{parts.path} {parts.query}")[0].lower()
+    label = fold_vietnamese(anchor_text or "")[0].lower()
+    combined = f"{label} {path_q}"
+
+    if any(term in combined for term in _HIGH_PRIORITY_TERMS):
+        return 0
+    if any(term in combined for term in _BOILERPLATE_TERMS):
+        return 3
+    if _ARTICLE_PATH_RE.search(path_q) or len(label.strip()) >= 28:
+        return 1
+    return 2
 
 
 @dataclass
@@ -104,6 +197,7 @@ class ScanRunner:
         report_fn: Callable[[Database, int, Path, bool], tuple[Path, Path]] | None = None,
         retention_fn: Callable[[Path, int], int] | None = None,
         notify_fn: Callable[[dict[str, Any], list[dict[str, Any]], dict[str, str], EnvSecrets], list[str]] | None = None,
+        chrome_render_fn: Callable[[str, int, bool], bytes | None] | None = None,
     ) -> None:
         self.db = db
         self.reports_dir = Path(reports_dir)
@@ -113,6 +207,7 @@ class ScanRunner:
         self._report_fn = report_fn if report_fn is not None else export_reports
         self._retention_fn = retention_fn if retention_fn is not None else purge_old_reports
         self._notify_fn = notify_fn if notify_fn is not None else send_notifications
+        self._chrome_render_fn = chrome_render_fn if chrome_render_fn is not None else render_dom_with_chrome
 
     def run_scan(
         self,
@@ -305,6 +400,8 @@ class ScanRunner:
         max_zip_mb = int(settings.get("max_zip_uncompressed_mb", "50"))
         max_zip_files = int(settings.get("max_zip_files", "30"))
         store_snippets = settings.get("store_snippets", "true").lower() == "true"
+        enable_js_fallback = settings.get("enable_js_render_fallback", "false").lower() == "true"
+        verify_tls = bool(portal.get("verify_tls", True))
         allowed_assets = list(portal.get("allowed_asset_domains") or [])
 
         max_pages = (
@@ -315,12 +412,19 @@ class ScanRunner:
         max_depth = 1 if mode == "incremental" else int(portal.get("max_depth", 2))
 
         with PortalClient(portal, timeout_sec=timeout_sec, max_file_mb=max_file_mb) as client:
-            queue: deque[tuple[str, int]] = deque()
+            queue: list[tuple[int, int, int, str]] = []
+            seq = 0
             queued_pages: set[str] = set()
             queued_assets: list[tuple[str, str]] = []
             seen_asset_set: set[str] = set()
 
-            def _enqueue_page(raw_url: str, depth: int) -> None:
+            def _enqueue_page(
+                raw_url: str,
+                depth: int,
+                anchor_text: str = "",
+                priority_override: int | None = None,
+            ) -> None:
+                nonlocal seq
                 canon = canonicalize_url(raw_url, base_url)
                 if not canon or not is_same_host(canon, base_url):
                     return
@@ -330,17 +434,19 @@ class ScanRunner:
                     _enqueue_asset(canon, base_url)
                     return
                 queued_pages.add(canon)
-                queue.append((canon, depth))
+                prio = priority_override if priority_override is not None else score_page_link(canon, anchor_text)
+                seq += 1
+                heapq.heappush(queue, (prio, depth, seq, canon))
 
             def _enqueue_asset(raw_url: str, parent: str) -> None:
                 canon = canonicalize_url(raw_url, parent)
                 if not canon or not is_allowed_asset(canon, base_url, allowed_assets):
                     return
-                if canon not in seen_asset_set:
+                if canon not in seen_asset_set and len(queued_assets) < _MAX_ASSETS_PER_PORTAL:
                     seen_asset_set.add(canon)
                     queued_assets.append((canon, parent))
 
-            _enqueue_page(base_url, 0)
+            _enqueue_page(base_url, 0, priority_override=-1)
             feeds_loaded = False
             root_checked = False
             checked_urls: set[str] = set()
@@ -348,7 +454,7 @@ class ScanRunner:
             max_fetch_attempts = max(max_pages * 3, max_pages + 5)
 
             while queue and stats.pages_scanned < max_pages and fetch_attempts < max_fetch_attempts:
-                page_url, depth = queue.popleft()
+                _prio, depth, _seq, page_url = heapq.heappop(queue)
                 fetch_attempts += 1
                 seen = self.db.get_seen_url(portal_id, page_url)
                 etag = "" if force_rescan else (seen["etag"] if seen else "")
@@ -416,6 +522,13 @@ class ScanRunner:
 
                 stats.pages_scanned += 1
                 parsed = parse_html(res.body, res.final_url, res.content_type)
+                if parsed.doc.warning == "js_warning" and enable_js_fallback and self._chrome_render_fn is not None:
+                    rendered = self._chrome_render_fn(res.final_url, min(timeout_sec, 12), verify_tls)
+                    if rendered:
+                        reparsed = parse_html(rendered, res.final_url, "text/html; charset=utf-8")
+                        if len(reparsed.doc.text) >= 50 or reparsed.page_links or reparsed.asset_links:
+                            parsed = reparsed
+
                 if parsed.doc.warning:
                     self.db.record_unparsed_item(
                         {
@@ -457,11 +570,15 @@ class ScanRunner:
 
                 if mode == "incremental" and not feeds_loaded and page_url == base_url:
                     feeds_loaded = True
+                    configured_seeds = {
+                        canonicalize_url(sp, base_url)
+                        for sp in (portal.get("seed_paths") or [])
+                    }
                     for u in discover_feed_urls(client, base_url, list(portal.get("seed_paths") or [])):
-                        _enqueue_page(u, 1)
+                        _enqueue_page(u, 1, priority_override=0 if u in configured_seeds else None)
                 if depth < max_depth:
                     for link in parsed.page_links:
-                        _enqueue_page(link, depth + 1)
+                        _enqueue_page(link, depth + 1, anchor_text=parsed.page_link_texts.get(link, ""))
                 for asset in parsed.asset_links:
                     _enqueue_asset(asset, page_url)
 

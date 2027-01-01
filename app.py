@@ -11,6 +11,7 @@ import streamlit as st
 
 from bmnn_scanner.config import get_paths, load_secrets
 from bmnn_scanner.db import Database, ScanAlreadyRunningError
+from bmnn_scanner.extractors import find_chrome_binary
 from bmnn_scanner.io_excel import (
     export_keywords_excel,
     export_portals_excel,
@@ -45,10 +46,37 @@ _REASON_LABELS = {
     "parse_error": "Lỗi đọc file",
 }
 
+_GROUP_OPTIONS = [
+    "Tất cả nhóm",
+    "Sở, Ban, ngành",
+    "Xã / Phường",
+    "Đảng / MTTQ / Đoàn thể",
+    "Cổng chuyên đề",
+    "Ngành dọc / Tư pháp",
+]
+
+
+def _classify_portal_group(note: str) -> str:
+    low = (note or "").lower()
+    if "sở" in low or "ban, ngành" in low:
+        return "Sở, Ban, ngành"
+    if "đảng" in low or "mttq" in low or "đoàn thể" in low:
+        return "Đảng / MTTQ / Đoàn thể"
+    if "chuyên đề" in low:
+        return "Cổng chuyên đề"
+    if "ngành dọc" in low or "tư pháp" in low:
+        return "Ngành dọc / Tư pháp"
+    return "Xã / Phường"
+
+
 _SHEETS_CSS = """
 <style>
+  header[data-testid="stHeader"] {
+    background: rgba(255, 255, 255, 0.92) !important;
+    border-bottom: 1px solid #e8eaed;
+  }
   .block-container {
-    padding-top: 3.4rem !important;
+    padding-top: 3.5rem !important;
     padding-bottom: 1.5rem !important;
     padding-left: 1.5rem !important;
     padding-right: 1.5rem !important;
@@ -107,17 +135,19 @@ _SHEETS_CSS = """
   .gs-pill.med  { background: #fef7e0; border-color: #fde293; color: #b06000; }
   .gs-pill.low  { background: #e8f0fe; border-color: #aecbfa; color: #1967d2; }
   .gs-pill.ok   { background: #e6f4ea; border-color: #a8dab5; color: #137333; }
+  [role="tablist"],
   div[data-baseweb="tab-list"] {
-    gap: 2px;
-    background: #f1f3f4;
-    padding: 4px 6px 0 6px;
-    border-radius: 8px 8px 0 0;
-    border: 1px solid #dadce0;
-    border-bottom: none;
+    gap: 4px !important;
+    background: #f1f3f4 !important;
+    padding: 5px 8px 0 8px !important;
+    border-radius: 8px 8px 0 0 !important;
+    border: 1px solid #dadce0 !important;
+    border-bottom: 1px solid #dadce0 !important;
   }
   div[data-baseweb="tab-highlight"] {
     background-color: #188038 !important;
   }
+  [role="tab"][data-testid="stTab"],
   button[data-baseweb="tab"] {
     background: transparent !important;
     border-radius: 6px 6px 0 0 !important;
@@ -125,11 +155,24 @@ _SHEETS_CSS = """
     font-size: 13px !important;
     font-weight: 600 !important;
     color: #3c4043 !important;
+    border-bottom: 3px solid transparent !important;
   }
+  [role="tab"][data-testid="stTab"] p,
+  button[data-baseweb="tab"] p {
+    font-size: 13px !important;
+    font-weight: 600 !important;
+    color: inherit !important;
+  }
+  [role="tab"][data-testid="stTab"][aria-selected="true"],
   button[data-baseweb="tab"][aria-selected="true"] {
     background: #ffffff !important;
     color: #188038 !important;
+    border: 1px solid #dadce0 !important;
     border-bottom: 3px solid #188038 !important;
+  }
+  [role="tab"][data-testid="stTab"][aria-selected="true"] p,
+  button[data-baseweb="tab"][aria-selected="true"] p {
+    color: #188038 !important;
   }
   .gs-fx-bar {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -233,14 +276,20 @@ def _render_header(db: Database) -> None:
 
 
 def _render_matrix_sheet(db: Database, paths, secrets) -> None:
-    # Formula-bar style toolbar
-    tb1, tb2, tb3, tb4, tb5, tb6 = st.columns([0.45, 2.8, 1.5, 1.1, 1.0, 1.75])
+    # Formula-bar style toolbar with group + status filters
+    tb1, tb2, tb_grp, tb3, tb4, tb5, tb6 = st.columns([0.42, 2.3, 1.45, 1.25, 0.9, 0.95, 1.6])
     tb1.markdown('<div class="gs-fx-bar">fx</div>', unsafe_allow_html=True)
     search_q = tb2.text_input(
         "Tìm kiếm",
         placeholder="Tìm tên cơ quan/đơn vị, URL, ghi chú...",
         label_visibility="collapsed",
         key="mx_search",
+    )
+    group_filter = tb_grp.selectbox(
+        "Nhóm đơn vị",
+        _GROUP_OPTIONS,
+        label_visibility="collapsed",
+        key="mx_group",
     )
     status_filter = tb3.selectbox(
         "Lọc trạng thái",
@@ -285,7 +334,10 @@ def _render_matrix_sheet(db: Database, paths, secrets) -> None:
     q = search_q.strip().lower()
     filtered: list[dict[str, Any]] = []
     for r in rows:
-        if q and q not in f"{r['name']} {r['base_url']} {r['note']}".lower():
+        grp = _classify_portal_group(r.get("note", ""))
+        if group_filter != "Tất cả nhóm" and grp != group_filter:
+            continue
+        if q and q not in f"{r['name']} {r['base_url']} {r['note']} {grp}".lower():
             continue
         if status_filter == "Có cảnh báo" and r["open_total"] == 0:
             continue
@@ -322,6 +374,7 @@ def _render_matrix_sheet(db: Database, paths, secrets) -> None:
         rec: dict[str, Any] = {
             "STT": r["stt"],
             "Cổng thông tin": r["name"],
+            "Nhóm": _classify_portal_group(r.get("note", "")),
             "URL": r["base_url"],
             "Trạng thái": r["status_summary"],
             "Cao": r["open_high"],
@@ -348,14 +401,15 @@ def _render_matrix_sheet(db: Database, paths, secrets) -> None:
     )
 
     col_config: dict[str, Any] = {
-        "STT": st.column_config.NumberColumn("STT", width=55, pinned=True),
-        "Cổng thông tin": st.column_config.TextColumn("Cổng thông tin", width=165, pinned=True),
+        "STT": st.column_config.NumberColumn("STT", width=52, pinned=True),
+        "Cổng thông tin": st.column_config.TextColumn("Cổng thông tin", width=185, pinned=True),
+        "Nhóm": st.column_config.TextColumn("Nhóm", width=135),
         "URL": st.column_config.LinkColumn("Link cổng", width=215),
         "Trạng thái": st.column_config.TextColumn("Trạng thái", width=130),
-        "Cao": st.column_config.NumberColumn("Cao", width=58),
-        "TB": st.column_config.NumberColumn("TB", width=56),
-        "Thấp": st.column_config.NumberColumn("Thấp", width=62),
-        "Chờ tay": st.column_config.NumberColumn("Chờ tay", width=76),
+        "Cao": st.column_config.NumberColumn("Cao", width=56),
+        "TB": st.column_config.NumberColumn("TB", width=54),
+        "Thấp": st.column_config.NumberColumn("Thấp", width=60),
+        "Chờ tay": st.column_config.NumberColumn("Chờ tay", width=74),
         "Quét gần nhất": st.column_config.TextColumn("Quét gần nhất", width=135),
         "Ghi chú": st.column_config.TextColumn("Ghi chú", width=180),
     }
@@ -371,7 +425,7 @@ def _render_matrix_sheet(db: Database, paths, secrets) -> None:
     )
 
     # Compact inline inspector & quick-note editor below the sheet
-    with st.expander("🔍 Xem chi tiết / sửa ghi chú / quét riêng 1 cổng", expanded=False):
+    with st.expander("🔍 Xem chi tiết kèm Link trực tiếp / sửa ghi chú / quét riêng 1 cổng", expanded=False):
         options = {f"#{r['stt']} — {r['name']} ({r['base_url']})": r for r in filtered}
         picked_lbl = st.selectbox("Chọn cổng cần xem chi tiết", list(options.keys()), key="mx_pick_portal")
         picked = options[picked_lbl]
@@ -395,18 +449,41 @@ def _render_matrix_sheet(db: Database, paths, secrets) -> None:
 
         p_findings = db.list_findings({"portal_id": pid})
         if p_findings:
-            st.markdown(f"**Cảnh báo của {picked['name']} ({len(p_findings)}):**")
-            for pf in p_findings[:20]:
-                st.text(
-                    f"#{pf['id']} [{_SEVERITY_LABELS.get(pf['severity'], pf['severity'])}] "
-                    f"[{_STATUS_LABELS.get(pf['status'], pf['status'])}] {pf['rule_code']} — {pf['url']}"
-                )
-                if pf.get("snippet"):
-                    st.code(pf["snippet"], language=None)
+            st.caption(f"Tìm thấy {len(p_findings)} cảnh báo cho {picked['name']} — nhấp trực tiếp vào cột Link để kiểm tra:")
+            pf_df = pd.DataFrame(
+                [
+                    {
+                        "ID": int(pf["id"]),
+                        "Mức độ": _SEVERITY_LABELS.get(pf["severity"], pf["severity"]),
+                        "Trạng thái": _STATUS_LABELS.get(pf["status"], pf["status"]),
+                        "Mã": pf["rule_code"],
+                        "Nguồn": pf["source_type"],
+                        "Link trực tiếp": pf["url"],
+                        "Tiêu đề": pf.get("page_title", ""),
+                        "Trích đoạn": pf.get("snippet", ""),
+                    }
+                    for pf in p_findings[:30]
+                ]
+            )
+            st.dataframe(
+                pf_df,
+                hide_index=True,
+                width="stretch",
+                column_config={
+                    "ID": st.column_config.NumberColumn("ID", width=55),
+                    "Mức độ": st.column_config.TextColumn("Mức độ", width=85),
+                    "Trạng thái": st.column_config.TextColumn("Trạng thái", width=110),
+                    "Mã": st.column_config.TextColumn("Mã", width=70),
+                    "Nguồn": st.column_config.TextColumn("Nguồn", width=65),
+                    "Link trực tiếp": st.column_config.LinkColumn("Link bài / tệp", width=260),
+                    "Tiêu đề": st.column_config.TextColumn("Tiêu đề", width=220),
+                    "Trích đoạn": st.column_config.TextColumn("Trích đoạn", width=320),
+                },
+            )
         else:
             st.caption("Không có cảnh báo nào cho cổng này.")
 
-    # Bulk Google Sheets-style inline editor for 104 portal configs & notes
+    # Bulk Google Sheets-style inline editor for portal configs & notes
     with st.expander("✏️ Chỉnh sửa hàng loạt dạng bảng tính (Bật/Tắt, Trang/đợt, Delay, Ghi chú)", expanded=False):
         edit_df = pd.DataFrame(
             [
@@ -470,7 +547,7 @@ def _render_findings_sheet(db: Database, paths) -> None:
     runs = db.list_scan_runs(limit=30)
     run_opts = {"Tất cả đợt": None} | {f"#{r['id']} ({r['started_at'][:10]})": r["id"] for r in runs}
 
-    f1, f2, f3, f4, f5, f6 = st.columns([1.2, 1.0, 1.5, 1.2, 1.0, 1.3])
+    f1, f2, f3, f4, f5, f6 = st.columns([1.15, 0.95, 1.45, 1.15, 1.0, 1.3])
     status_sel = f1.selectbox(
         "Trạng thái",
         ["Tất cả", "new", "investigating", "false_positive", "resolved"],
@@ -498,6 +575,13 @@ def _render_findings_sheet(db: Database, paths) -> None:
                 width="stretch",
             )
 
+    fs_query = st.text_input(
+        "Lọc nhanh cảnh báo",
+        placeholder="Tìm theo cổng, URL, mã quy tắc (BM-11...), tiêu đề hoặc trích đoạn...",
+        label_visibility="collapsed",
+        key="fs_search",
+    ).strip().lower()
+
     rows = db.list_findings(
         {
             "status": None if status_sel == "Tất cả" else status_sel,
@@ -507,26 +591,32 @@ def _render_findings_sheet(db: Database, paths) -> None:
             "removed_only": removed_only,
         }
     )
+    if fs_query:
+        rows = [
+            f for f in rows
+            if fs_query in f"{f.get('portal_name','')} {f.get('url','')} {f.get('rule_code','')} {f.get('page_title','')} {f.get('snippet','')}".lower()
+        ]
 
     if not rows:
         st.info("Chưa có cảnh báo nào khớp bộ lọc.")
         return
 
-    st.caption(f"Tìm thấy **{len(rows)}** cảnh báo — sửa trực tiếp cột **Trạng thái** và **Ghi chú xử lý** rồi nhấn Lưu.")
+    st.caption(f"Tìm thấy **{len(rows)}** cảnh báo — nhấp trực tiếp cột **Link bài / tệp** để kiểm tra, sửa **Trạng thái** & **Ghi chú xử lý** rồi nhấn Lưu.")
     df = pd.DataFrame(
         [
             {
                 "ID": int(f["id"]),
                 "Mức độ": _SEVERITY_LABELS.get(f["severity"], f["severity"]),
                 "Trạng thái": _STATUS_LABELS.get(f["status"], f["status"]),
-                "Nghi gỡ": "⏳ Chờ XN" if f.get("removed_detected_at") else "",
                 "Cổng": f["portal_name"],
-                "Nguồn": f["source_type"],
                 "Mã": f["rule_code"],
-                "Lần": int(f["match_count"]),
-                "URL": f["url"],
+                "Nguồn": f["source_type"],
+                "Link bài / tệp": f["url"],
                 "Tiêu đề": f.get("page_title", ""),
                 "Trích đoạn": f.get("snippet", ""),
+                "Trang chứa": f.get("parent_page_url", ""),
+                "Lần": int(f["match_count"]),
+                "Nghi gỡ": "⏳ Chờ XN" if f.get("removed_detected_at") else "",
                 "Ghi chú xử lý": f.get("reviewer_note", ""),
                 "Đợt": f.get("scan_run_id") or "",
             }
@@ -535,23 +625,29 @@ def _render_findings_sheet(db: Database, paths) -> None:
     )
     edited = st.data_editor(
         df,
-        disabled=["ID", "Mức độ", "Nghi gỡ", "Cổng", "Nguồn", "Mã", "Lần", "URL", "Tiêu đề", "Trích đoạn", "Đợt"],
+        disabled=["ID", "Mức độ", "Cổng", "Mã", "Nguồn", "Link bài / tệp", "Tiêu đề", "Trích đoạn", "Trang chứa", "Lần", "Nghi gỡ", "Đợt"],
         hide_index=True,
         width="stretch",
         height=490,
         key="fs_editor",
         column_config={
-            "ID": st.column_config.NumberColumn("ID", width="small", pinned=True),
-            "Mức độ": st.column_config.TextColumn("Mức độ", width="small", pinned=True),
+            "ID": st.column_config.NumberColumn("ID", width=55, pinned=True),
+            "Mức độ": st.column_config.TextColumn("Mức độ", width=95, pinned=True),
             "Trạng thái": st.column_config.SelectboxColumn(
                 "Trạng thái",
                 options=list(_STATUS_LABELS.values()),
                 required=True,
-                width="small",
+                width=120,
             ),
-            "URL": st.column_config.LinkColumn("URL", width="medium"),
-            "Trích đoạn": st.column_config.TextColumn("Trích đoạn ngắn", width="large"),
-            "Ghi chú xử lý": st.column_config.TextColumn("Ghi chú xử lý", width="medium"),
+            "Cổng": st.column_config.TextColumn("Cổng", width=175),
+            "Mã": st.column_config.TextColumn("Mã", width=68),
+            "Nguồn": st.column_config.TextColumn("Nguồn", width=62),
+            "Link bài / tệp": st.column_config.LinkColumn("Link bài / tệp", width=265),
+            "Tiêu đề": st.column_config.TextColumn("Tiêu đề", width=220),
+            "Trích đoạn": st.column_config.TextColumn("Trích đoạn ngắn", width=310),
+            "Trang chứa": st.column_config.LinkColumn("Trang chứa file", width=180),
+            "Lần": st.column_config.NumberColumn("Lần", width=50),
+            "Ghi chú xử lý": st.column_config.TextColumn("Ghi chú xử lý", width=180),
         },
     )
 
@@ -992,10 +1088,12 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
     st.divider()
     st.markdown("##### Cài đặt vận hành & Cảnh báo (không lưu mật khẩu/token trong SQLite)")
     s = db.get_settings()
+    chrome_bin = find_chrome_binary()
     st.caption(
         f"Trạng thái bí mật từ `.env`: "
         f"SMTP_PASSWORD={'Đã nạp' if secrets.smtp_password else 'Chưa nạp'} | "
-        f"TELEGRAM_BOT_TOKEN={'Đã nạp' if secrets.telegram_bot_token else 'Chưa nạp'}"
+        f"TELEGRAM_BOT_TOKEN={'Đã nạp' if secrets.telegram_bot_token else 'Chưa nạp'} | "
+        f"Chrome headless={'Sẵn sàng' if chrome_bin else 'Chưa cài đặt'}"
     )
     with st.form("settings_form"):
         c1, c2, c3 = st.columns(3)
@@ -1008,6 +1106,10 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
         retention = c6.number_input("Tự xóa báo cáo sau (ngày, 0=tắt)", min_value=0, max_value=3650, value=int(s["report_retention_days"]))
 
         store_snippets = st.checkbox("Lưu trích đoạn ngắn (~120 ký tự) trong báo cáo cục bộ", value=s["store_snippets"].lower() == "true")
+        js_fallback = st.checkbox(
+            "Bật Chrome headless đọc trang JS/SPA khi HTML tĩnh trống (tùy chọn)",
+            value=s.get("enable_js_render_fallback", "false").lower() == "true",
+        )
         notify_enabled = st.checkbox("Bật gửi cảnh báo Email / Telegram", value=s["notify_enabled"].lower() == "true")
         n1, n2, n3 = st.columns(3)
         min_sev = n1.selectbox("Ngưỡng mức độ cảnh báo", ["high", "medium", "low"], index=["high", "medium", "low"].index(s["notify_min_severity"]))
@@ -1033,6 +1135,7 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
                     "max_zip_files": str(int(zip_files)),
                     "report_retention_days": str(int(retention)),
                     "store_snippets": "true" if store_snippets else "false",
+                    "enable_js_render_fallback": "true" if js_fallback else "false",
                     "notify_enabled": "true" if notify_enabled else "false",
                     "notify_min_severity": min_sev,
                     "notify_include_url": "true" if notify_url else "false",
@@ -1048,13 +1151,19 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
             st.success("Đã lưu cài đặt.")
             st.rerun()
 
-    if st.button("Gửi thử thông báo (Test Alert)"):
+    mc1, mc2 = st.columns(2)
+    if mc1.button("Gửi thử thông báo (Test Alert)", width="stretch"):
         errs = send_test_notification(db.get_settings(), secrets)
         if errs:
             for e in errs:
                 st.error(e)
         else:
             st.success("Đã gửi thử thành công (hoặc chưa điền kênh gửi).")
+    if mc2.button("🧹 Gộp cảnh báo mở trùng lặp", width="stretch"):
+        removed = db.deduplicate_open_findings()
+        st.success(f"Đã gộp {removed} bản ghi cảnh báo mở trùng lặp.")
+        if removed:
+            st.rerun()
 
 
 def main() -> None:

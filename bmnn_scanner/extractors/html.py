@@ -68,31 +68,49 @@ def _make_soup(html_text: str) -> BeautifulSoup:
         return BeautifulSoup(html_text, "html.parser")
 
 
+_INLINE_ASSET_RE = re.compile(
+    r"""['"]([^'"]+\.(?:pdf|docx?|xlsx?|zip|rar)(?:\?[^'"]*)?)['"]""",
+    re.IGNORECASE,
+)
+
+
 def parse_html(content: bytes, base_url: str, content_type: str = "") -> HtmlParseResult:
-    """Parse HTML bytes into cleaned text, page links, attachment links, and SPA warnings."""
+    """Parse HTML bytes into cleaned text, page links, link labels, attachment links, and SPA warnings."""
     html_text = _decode_html(content, content_type)
     soup = _make_soup(html_text)
 
     title = soup.title.get_text(" ", strip=True) if soup.title else ""
     page_links: list[str] = []
     asset_links: list[str] = []
+    page_link_texts: dict[str, str] = {}
     seen_page: set[str] = set()
     seen_asset: set[str] = set()
+
+    def _add_asset(link: str) -> None:
+        if link not in seen_asset:
+            seen_asset.add(link)
+            asset_links.append(link)
+
+    def _add_page(link: str, label: str = "") -> None:
+        if link not in seen_page:
+            seen_page.add(link)
+            page_links.append(link)
+        clean_label = " ".join((label or "").split())[:240]
+        if clean_label and len(clean_label) > len(page_link_texts.get(link, "")):
+            page_link_texts[link] = clean_label
 
     for tag in soup.find_all("a", href=True):
         link = _normalize_discovered_link(tag.get("href", ""), base_url)
         if not link:
             continue
+        label = tag.get_text(" ", strip=True) or str(tag.get("title") or "")
         if _is_asset_url(link):
-            if link not in seen_asset:
-                seen_asset.add(link)
-                asset_links.append(link)
+            _add_asset(link)
         else:
-            if link not in seen_page:
-                seen_page.add(link)
-                page_links.append(link)
+            _add_page(link, label)
 
-    for tag_name, attr in (("iframe", "src"), ("embed", "src"), ("object", "data")):
+    # Support framesets (e.g., Domino / legacy government portals) and embedded viewers.
+    for tag_name, attr in (("frame", "src"), ("iframe", "src")):
         for tag in soup.find_all(tag_name):
             raw = tag.get(attr)
             if not raw:
@@ -100,9 +118,35 @@ def parse_html(content: bytes, base_url: str, content_type: str = "") -> HtmlPar
             link = _normalize_discovered_link(str(raw), base_url)
             if not link:
                 continue
-            if link not in seen_asset:
-                seen_asset.add(link)
-                asset_links.append(link)
+            if _is_asset_url(link):
+                _add_asset(link)
+            else:
+                _add_page(link, str(tag.get("title") or tag.get("name") or ""))
+
+    for tag_name, attr in (("embed", "src"), ("object", "data")):
+        for tag in soup.find_all(tag_name):
+            raw = tag.get(attr)
+            if not raw:
+                continue
+            link = _normalize_discovered_link(str(raw), base_url)
+            if link:
+                _add_asset(link)
+
+    # Discover document links stored in data-href/data-url or inline onclick handlers.
+    for tag in soup.find_all(attrs={"data-href": True}):
+        link = _normalize_discovered_link(str(tag.get("data-href") or ""), base_url)
+        if link and _is_asset_url(link):
+            _add_asset(link)
+    for tag in soup.find_all(attrs={"data-url": True}):
+        link = _normalize_discovered_link(str(tag.get("data-url") or ""), base_url)
+        if link and _is_asset_url(link):
+            _add_asset(link)
+    for tag in soup.find_all(attrs={"onclick": True}):
+        onclick = str(tag.get("onclick") or "")
+        for m in _INLINE_ASSET_RE.finditer(onclick):
+            link = _normalize_discovered_link(m.group(1), base_url)
+            if link and _is_asset_url(link):
+                _add_asset(link)
 
     for noise in soup(["script", "style", "noscript", "svg"]):
         noise.decompose()
@@ -127,4 +171,9 @@ def parse_html(content: bytes, base_url: str, content_type: str = "") -> HtmlPar
         warning=warning,
         detail=detail,
     )
-    return HtmlParseResult(doc=doc, page_links=page_links, asset_links=asset_links)
+    return HtmlParseResult(
+        doc=doc,
+        page_links=page_links,
+        asset_links=asset_links,
+        page_link_texts=page_link_texts,
+    )

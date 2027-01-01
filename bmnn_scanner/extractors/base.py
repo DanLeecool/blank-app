@@ -22,6 +22,7 @@ class HtmlParseResult:
     doc: ExtractedDocument
     page_links: list[str] = field(default_factory=list)
     asset_links: list[str] = field(default_factory=list)
+    page_link_texts: dict[str, str] = field(default_factory=dict)
 
 
 @runtime_checkable
