@@ -175,10 +175,32 @@ class ScanRunner:
                                 total_stats.errors_count += st.errors_count
                                 if st.root_failed:
                                     portal_failures += 1
+                                p_status = (
+                                    "failed"
+                                    if st.root_failed
+                                    else ("alert" if st.findings_new > 0 else ("error" if st.errors_count > 0 else "ok"))
+                                )
+                                self.db.record_scan_run_portal(
+                                    run_id,
+                                    int(portal["id"]),
+                                    {
+                                        "status": p_status,
+                                        "pages_scanned": st.pages_scanned,
+                                        "files_scanned": st.files_scanned,
+                                        "findings_new": st.findings_new,
+                                        "errors_count": st.errors_count,
+                                        "needs_ocr_count": st.needs_ocr_count,
+                                    },
+                                )
                                 msg = f"Xong {portal['name']}: +{st.findings_new} cảnh báo mới"
                             except Exception as exc:
                                 portal_failures += 1
                                 total_stats.errors_count += 1
+                                self.db.record_scan_run_portal(
+                                    run_id,
+                                    int(portal["id"]),
+                                    {"status": "failed", "errors_count": 1},
+                                )
                                 msg = f"Lỗi {portal['name']}: {exc}"
 
                             if progress_cb:

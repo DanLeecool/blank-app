@@ -381,3 +381,159 @@ def purge_old_reports(
             except OSError:
                 continue
     return deleted
+
+
+def _matrix_cell_fill(val: str) -> PatternFill | None:
+    if not val:
+        return None
+    if "Cao" in val or "Cần xử lý" in val or "Lỗi kết nối" in val:
+        return PatternFill(start_color="FCE8E6", end_color="FCE8E6", fill_type="solid")
+    if "TB" in val or "Theo dõi" in val or "lỗi" in val or "Chờ kiểm tra" in val or "scan" in val:
+        return PatternFill(start_color="FEF7E0", end_color="FEF7E0", fill_type="solid")
+    if "Thấp" in val or "Mức thấp" in val:
+        return PatternFill(start_color="E8F0FE", end_color="E8F0FE", fill_type="solid")
+    if "Sạch" in val:
+        return PatternFill(start_color="E6F4EA", end_color="E6F4EA", fill_type="solid")
+    if "Tắt" in val:
+        return PatternFill(start_color="F1F3F4", end_color="F1F3F4", fill_type="solid")
+    return None
+
+
+def export_matrix_excel(
+    db: Database,
+    path: Path,
+    max_runs: int = 24,
+    newest_first: bool = True,
+) -> Path:
+    """Export the 104-portal x per-run matrix formatted for direct upload to Google Sheets / Excel."""
+    from openpyxl.styles import Alignment, Border, Side
+    from openpyxl.utils import get_column_letter
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    runs, rows = db.build_portal_run_matrix(max_runs=max_runs, newest_first=newest_first)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Ma_tran_ra_soat"
+
+    gs_header_fill = PatternFill(start_color="188038", end_color="188038", fill_type="solid")
+    gs_header_font = Font(color="FFFFFF", bold=True, size=10)
+    thin = Side(border_style="thin", color="DADCE0")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    run_headers = [
+        f"Đợt #{r['id']} ({str(r.get('started_at', ''))[:10]})"
+        for r in runs
+    ]
+    headers = [
+        "STT",
+        "Cổng thông tin",
+        "URL gốc",
+        "Trạng thái hiện tại",
+        "Cao",
+        "TB",
+        "Thấp",
+        "Lỗi/Scan chờ",
+        *run_headers,
+        "Quét gần nhất",
+        "Ghi chú",
+    ]
+    ws.append(headers)
+    for col_idx in range(1, len(headers) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = gs_header_fill
+        cell.font = gs_header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = border
+    ws.row_dimensions[1].height = 28
+
+    for row_idx, r in enumerate(rows, start=2):
+        url = str(r["base_url"])
+        run_vals = [_safe_excel_value(r["runs"].get(int(run["id"]), "—")) for run in runs]
+        vals = [
+            r["stt"],
+            _safe_excel_value(r["name"]),
+            _safe_excel_value(url),
+            _safe_excel_value(r["status_summary"]),
+            r["open_high"],
+            r["open_medium"],
+            r["open_low"],
+            r["unparsed_new"],
+            *run_vals,
+            _safe_excel_value(str(r.get("last_scanned_at", ""))[:19]),
+            _safe_excel_value(r.get("note", "")),
+        ]
+        ws.append(vals)
+        for col_idx in range(1, len(vals) + 1):
+            cell = ws.cell(row=row_idx, column=col_idx)
+            cell.border = border
+            cell.alignment = Alignment(vertical="center", wrap_text=(col_idx == len(vals)))
+            if col_idx == 4 or (9 <= col_idx < 9 + len(runs)):
+                fill = _matrix_cell_fill(str(vals[col_idx - 1]))
+                if fill:
+                    cell.fill = fill
+            if col_idx in (1, 5, 6, 7, 8):
+                cell.alignment = Alignment(horizontal="center", vertical="center")
+        if _is_http_url(url) and url[0] not in ("=", "+", "-", "@", "\t", "\r"):
+            ws.cell(row=row_idx, column=3).hyperlink = url
+
+    # Freeze STT, Portal Name, URL, and Header row (Google Sheets style)
+    ws.freeze_panes = "D2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(1, len(rows) + 1)}"
+
+    ws.column_dimensions["A"].width = 6
+    ws.column_dimensions["B"].width = 24
+    ws.column_dimensions["C"].width = 34
+    ws.column_dimensions["D"].width = 18
+    for col in ("E", "F", "G", "H"):
+        ws.column_dimensions[col].width = 8
+    for idx in range(len(runs)):
+        ws.column_dimensions[get_column_letter(9 + idx)].width = 19
+    ws.column_dimensions[get_column_letter(9 + len(runs))].width = 20
+    ws.column_dimensions[get_column_letter(10 + len(runs))].width = 28
+
+    # Sheet 2: Canh_bao_mo
+    ws_open = wb.create_sheet("Canh_bao_mo")
+    _style_header(ws_open, ["ID", "Mức độ", "Trạng thái", "Cổng", "Nguồn", "Mã", "Số lần", "URL", "Ngữ cảnh ngắn", "Ghi chú"])
+    open_findings = []
+    seen_ids: set[int] = set()
+    for st_name in ("new", "investigating"):
+        for f in db.list_findings({"status": st_name}):
+            if int(f["id"]) not in seen_ids:
+                seen_ids.add(int(f["id"]))
+                open_findings.append(f)
+    for row_idx, f in enumerate(open_findings, start=2):
+        url = str(f.get("url", ""))
+        ws_open.append(
+            [
+                f["id"],
+                _SEVERITY_LABELS.get(f["severity"], f["severity"]),
+                _STATUS_LABELS.get(f["status"], f["status"]),
+                _safe_excel_value(f.get("portal_name", "")),
+                _safe_excel_value(f.get("source_type", "")),
+                _safe_excel_value(f.get("rule_code", "")),
+                f.get("match_count", 0),
+                _safe_excel_value(url),
+                _safe_excel_value(f.get("snippet", "")),
+                _safe_excel_value(f.get("reviewer_note", "")),
+            ]
+        )
+        if _is_http_url(url) and url[0] not in ("=", "+", "-", "@", "\t", "\r"):
+            ws_open.cell(row=row_idx, column=8).hyperlink = url
+
+    # Sheet 3: Lich_su_dot_quet
+    ws_runs = wb.create_sheet("Lich_su_dot_quet")
+    _style_header(ws_runs, ["Đợt", "Bắt đầu", "Chế độ", "Trạng thái", "Tổng cổng", "Trang HTML", "File", "Cảnh báo mới", "PDF scan", "Lỗi"])
+    for r in db.list_scan_runs(limit=100):
+        ws_runs.append(
+            [
+                r["id"], r["started_at"], r["mode"], r["status"], r["portals_total"],
+                r["pages_scanned"], r["files_scanned"], r["findings_new"], r["needs_ocr_count"], r["errors_count"],
+            ]
+        )
+
+    wb.save(path)
+    wb.close()
+    return path
+

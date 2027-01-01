@@ -14,12 +14,12 @@ def test_app_renders_all_six_sections_and_quick_tester(tmp_path: Path, monkeypat
 
     labels = [t.label for t in at.tabs]
     expected = [
-        "Tổng quan",
+        "Ma trận 104 Cổng",
         "Cảnh báo & Xử lý",
-        "Cần kiểm tra thủ công",
+        "Kiểm tra thủ công",
         "Danh sách cổng",
-        "Bộ từ khóa & Ngoại lệ",
-        "Chạy rà soát & Cài đặt",
+        "Từ khóa & Ngoại lệ",
+        "Chạy quét & Cài đặt",
     ]
     assert labels == expected
 

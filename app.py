@@ -1,10 +1,12 @@
-"""Local single-user Streamlit dashboard (bind to 127.0.0.1) for BMNN portal keyword scanner."""
+"""Google Sheets-style local Streamlit dashboard (bind to 127.0.0.1) for BMNN portal scanner."""
 
 from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from typing import Any
 
+import pandas as pd
 import streamlit as st
 
 from bmnn_scanner.config import get_paths, load_secrets
@@ -17,7 +19,7 @@ from bmnn_scanner.io_excel import (
 )
 from bmnn_scanner.matcher import ExclusionRule, KeywordRule, match_document, validate_regex
 from bmnn_scanner.notifier import send_test_notification
-from bmnn_scanner.reports import export_reports
+from bmnn_scanner.reports import export_matrix_excel, export_reports
 from bmnn_scanner.runner import ProgressEvent, ScanRunner
 
 _SEVERITY_LABELS = {"high": "Cao", "medium": "Trung bình", "low": "Thấp"}
@@ -27,7 +29,9 @@ _STATUS_LABELS = {
     "false_positive": "Báo nhầm",
     "resolved": "Đã gỡ",
 }
+_STATUS_FROM_LABEL = {v: k for k, v in _STATUS_LABELS.items()}
 _UNPARSED_STATUS_LABELS = {"new": "Mới", "checked": "Đã kiểm tra tay", "ignored": "Bỏ qua"}
+_UNPARSED_FROM_LABEL = {v: k for k, v in _UNPARSED_STATUS_LABELS.items()}
 _REASON_LABELS = {
     "needs_ocr": "PDF scan (chưa OCR)",
     "unsupported_no_converter": ".doc thiếu converter",
@@ -41,6 +45,112 @@ _REASON_LABELS = {
     "parse_error": "Lỗi đọc file",
 }
 
+_SHEETS_CSS = """
+<style>
+  .block-container {
+    padding-top: 3.4rem !important;
+    padding-bottom: 1.5rem !important;
+    padding-left: 1.5rem !important;
+    padding-right: 1.5rem !important;
+    max-width: 100% !important;
+  }
+  .gs-topbar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 9px 14px;
+    background: #ffffff;
+    border: 1px solid #dadce0;
+    border-top: 4px solid #188038;
+    border-radius: 8px;
+    margin-bottom: 10px;
+  }
+  .gs-logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 6px;
+    background: #188038;
+    color: #ffffff;
+    font-weight: 800;
+    font-size: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .gs-title {
+    font-size: 18px;
+    font-weight: 700;
+    color: #202124;
+    line-height: 1.25;
+  }
+  .gs-sub {
+    font-size: 12px;
+    color: #5f6368;
+  }
+  .gs-kpi-strip {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .gs-pill {
+    background: #f8f9fa;
+    border: 1px solid #dadce0;
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-size: 13px;
+    color: #202124;
+  }
+  .gs-pill b { font-size: 14px; }
+  .gs-pill.high { background: #fce8e6; border-color: #f6aea9; color: #a50e0e; }
+  .gs-pill.med  { background: #fef7e0; border-color: #fde293; color: #b06000; }
+  .gs-pill.low  { background: #e8f0fe; border-color: #aecbfa; color: #1967d2; }
+  .gs-pill.ok   { background: #e6f4ea; border-color: #a8dab5; color: #137333; }
+  div[data-baseweb="tab-list"] {
+    gap: 2px;
+    background: #f1f3f4;
+    padding: 4px 6px 0 6px;
+    border-radius: 8px 8px 0 0;
+    border: 1px solid #dadce0;
+    border-bottom: none;
+  }
+  div[data-baseweb="tab-highlight"] {
+    background-color: #188038 !important;
+  }
+  button[data-baseweb="tab"] {
+    background: transparent !important;
+    border-radius: 6px 6px 0 0 !important;
+    padding: 7px 14px !important;
+    font-size: 13px !important;
+    font-weight: 600 !important;
+    color: #3c4043 !important;
+  }
+  button[data-baseweb="tab"][aria-selected="true"] {
+    background: #ffffff !important;
+    color: #188038 !important;
+    border-bottom: 3px solid #188038 !important;
+  }
+  .gs-fx-bar {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 13px;
+    font-weight: 700;
+    color: #188038;
+    background: #e6f4ea;
+    border: 1px solid #a8dab5;
+    border-radius: 6px;
+    padding: 7px 10px;
+    text-align: center;
+    margin-top: 2px;
+  }
+  .gs-legend {
+    font-size: 12px;
+    color: #5f6368;
+    margin: 4px 0 8px 0;
+  }
+</style>
+"""
+
 
 def _init_runtime():
     paths = get_paths()
@@ -51,136 +161,432 @@ def _init_runtime():
     return paths, db, secrets
 
 
-def _render_overview(db: Database) -> None:
-    st.subheader("Tổng quan hệ thống")
-    portals = db.list_portals(enabled_only=True)
+def _style_status_cell(val: Any) -> str:
+    s = "" if val is None else str(val)
+    if not s or s == "—":
+        return "color: #9aa0a6; background-color: #fafafa;"
+    if "Cao" in s or "Cần xử lý" in s or "Lỗi kết nối" in s:
+        return "background-color: #fce8e6; color: #a50e0e; font-weight: 600;"
+    if "TB" in s or "Theo dõi" in s or "lỗi" in s or "Chờ kiểm tra" in s or "scan" in s:
+        return "background-color: #fef7e0; color: #9a5700; font-weight: 500;"
+    if "Thấp" in s or "Mức thấp" in s:
+        return "background-color: #e8f0fe; color: #1967d2; font-weight: 500;"
+    if "Sạch" in s:
+        return "background-color: #e6f4ea; color: #137333;"
+    if "Tắt" in s:
+        return "background-color: #f1f3f4; color: #5f6368;"
+    return ""
+
+
+def _style_num_cell(val: Any, kind: str) -> str:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return ""
+    if n <= 0:
+        return "color: #9aa0a6;"
+    if kind == "high":
+        return "background-color: #fce8e6; color: #a50e0e; font-weight: 700;"
+    if kind == "medium":
+        return "background-color: #fef7e0; color: #9a5700; font-weight: 600;"
+    if kind == "low":
+        return "background-color: #e8f0fe; color: #1967d2; font-weight: 600;"
+    return "background-color: #fef7e0; color: #9a5700; font-weight: 600;"
+
+
+def _render_header(db: Database) -> None:
+    portals = db.list_portals(enabled_only=False)
+    enabled_n = sum(1 for p in portals if p["enabled"])
     findings = db.list_findings()
-    new_findings = [f for f in findings if f["status"] == "new"]
-    high_open = [f for f in findings if f["severity"] == "high" and f["status"] in {"new", "investigating"}]
-    removed_suspected = [f for f in findings if f.get("removed_detected_at") and f["status"] in {"new", "investigating"}]
-    unparsed_new = db.list_unparsed_items(status="new")
-    runs = db.list_scan_runs(limit=20)
+    open_f = [f for f in findings if f["status"] in {"new", "investigating"}]
+    open_high = sum(1 for f in open_f if f["severity"] == "high")
+    open_med = sum(1 for f in open_f if f["severity"] == "medium")
+    open_low = sum(1 for f in open_f if f["severity"] == "low")
+    unparsed_n = len(db.list_unparsed_items(status="new"))
+    runs = db.list_scan_runs(limit=50)
+    latest_txt = (
+        f"Đợt gần nhất: #{runs[0]['id']} ({runs[0]['status']}) · {str(runs[0]['started_at'])[:16].replace('T', ' ')}"
+        if runs
+        else "Chưa có đợt quét"
+    )
 
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Cổng đang bật", len(portals))
-    c2.metric("Cảnh báo Mới", len(new_findings))
-    c3.metric("Mức Cao đang mở", len(high_open))
-    c4.metric("Nghi đã gỡ", len(removed_suspected))
-    c5.metric("Cần kiểm tra tay", len(unparsed_new))
+    st.markdown(
+        f"""
+        <div class="gs-topbar">
+          <div class="gs-logo">▦</div>
+          <div>
+            <div class="gs-title">Bảng theo dõi rà soát BMNN — {len(portals)} Cổng thông tin điện tử</div>
+            <div class="gs-sub">Giao diện bảng tính kiểu Google Sheets · Vận hành cục bộ (127.0.0.1) · {latest_txt}</div>
+          </div>
+        </div>
+        <div class="gs-kpi-strip">
+          <div class="gs-pill ok">Cổng đang bật: <b>{enabled_n}/{len(portals)}</b></div>
+          <div class="gs-pill">Tổng đợt quét: <b>{len(runs)}</b></div>
+          <div class="gs-pill high">Cao đang mở: <b>{open_high}</b></div>
+          <div class="gs-pill med">TB đang mở: <b>{open_med}</b></div>
+          <div class="gs-pill low">Thấp đang mở: <b>{open_low}</b></div>
+          <div class="gs-pill">Chờ kiểm tra tay: <b>{unparsed_n}</b></div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
-    if runs:
-        latest = runs[0]
-        st.caption(
-            f"Đợt quét gần nhất: #{latest['id']} ({latest['mode']}) — {latest['started_at']} — "
-            f"trạng thái: **{latest['status']}** | phát hiện mới: **{latest['findings_new']}**"
+
+def _render_matrix_sheet(db: Database, paths, secrets) -> None:
+    # Formula-bar style toolbar
+    tb1, tb2, tb3, tb4, tb5, tb6 = st.columns([0.45, 2.8, 1.5, 1.1, 1.0, 1.75])
+    tb1.markdown('<div class="gs-fx-bar">fx</div>', unsafe_allow_html=True)
+    search_q = tb2.text_input(
+        "Tìm kiếm",
+        placeholder="Tìm tên xã/phường, URL, ghi chú...",
+        label_visibility="collapsed",
+        key="mx_search",
+    )
+    status_filter = tb3.selectbox(
+        "Lọc trạng thái",
+        ["Tất cả", "Có cảnh báo", "Mức Cao", "Chờ kiểm tra tay", "Sạch"],
+        label_visibility="collapsed",
+        key="mx_filter",
+    )
+    max_runs = tb4.selectbox(
+        "Số đợt",
+        [6, 12, 24, 50],
+        index=1,
+        format_func=lambda n: f"{n} đợt",
+        label_visibility="collapsed",
+        key="mx_max_runs",
+    )
+    newest_first = tb5.selectbox(
+        "Thứ tự",
+        [True, False],
+        format_func=lambda b: "Mới → Cũ" if b else "Cũ → Mới",
+        label_visibility="collapsed",
+        key="mx_order",
+    )
+
+    with tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False) as tf:
+        mx_xlsx = Path(tf.name)
+    try:
+        export_matrix_excel(db, mx_xlsx, max_runs=max_runs, newest_first=newest_first)
+        tb6.download_button(
+            "⬇ Xuất Google Sheet (.xlsx)",
+            data=mx_xlsx.read_bytes(),
+            file_name="ma_tran_ra_soat_bmnn.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            width="stretch",
+            key="mx_dl_xlsx",
         )
-        st.markdown("#### Lịch sử các đợt quét")
-        st.dataframe(
+    finally:
+        mx_xlsx.unlink(missing_ok=True)
+
+    runs, rows = db.build_portal_run_matrix(max_runs=max_runs, newest_first=newest_first)
+
+    # Apply filters
+    q = search_q.strip().lower()
+    filtered: list[dict[str, Any]] = []
+    for r in rows:
+        if q and q not in f"{r['name']} {r['base_url']} {r['note']}".lower():
+            continue
+        if status_filter == "Có cảnh báo" and r["open_total"] == 0:
+            continue
+        if status_filter == "Mức Cao" and r["open_high"] == 0:
+            continue
+        if status_filter == "Chờ kiểm tra tay" and r["unparsed_new"] == 0:
+            continue
+        if status_filter == "Sạch" and (r["open_total"] > 0 or r["unparsed_new"] > 0 or not r["last_scanned_at"]):
+            continue
+        filtered.append(r)
+
+    st.markdown(
+        f'<div class="gs-legend">Hiển thị <b>{len(filtered)}/{len(rows)}</b> dòng cổng × <b>{len(runs)}</b> cột đợt rà soát · '
+        'Chú thích: 🔴 Cao · 🟡 Trung bình · 🔵 Thấp · ⚠️ Lỗi/Chờ tay · 📷 PDF scan · ✅ Sạch · — Không nằm trong đợt quét đó</div>',
+        unsafe_allow_html=True,
+    )
+
+    run_col_map: dict[int, str] = {}
+    for run in runs:
+        date_short = str(run.get("started_at", ""))[5:10]
+        if len(date_short) == 5:
+            mm, dd = date_short.split("-")
+            date_lbl = f"{dd}/{mm}"
+        else:
+            date_lbl = ""
+        run_col_map[int(run["id"])] = f"Đợt #{run['id']} ({date_lbl})"
+
+    if not filtered:
+        st.info("Không có dòng nào khớp bộ lọc hiện tại (hoặc chưa nhập cổng thông tin).")
+        return
+
+    records: list[dict[str, Any]] = []
+    for r in filtered:
+        rec: dict[str, Any] = {
+            "STT": r["stt"],
+            "Cổng thông tin": r["name"],
+            "URL": r["base_url"],
+            "Trạng thái": r["status_summary"],
+            "Cao": r["open_high"],
+            "TB": r["open_medium"],
+            "Thấp": r["open_low"],
+            "Chờ tay": r["unparsed_new"],
+        }
+        for run in runs:
+            rid = int(run["id"])
+            rec[run_col_map[rid]] = r["runs"].get(rid, "—")
+        rec["Quét gần nhất"] = str(r.get("last_scanned_at", ""))[:16].replace("T", " ")
+        rec["Ghi chú"] = r.get("note", "")
+        records.append(rec)
+
+    df = pd.DataFrame(records)
+    run_col_names = list(run_col_map.values())
+    styler = (
+        df.style
+        .map(_style_status_cell, subset=["Trạng thái", *run_col_names])
+        .map(lambda v: _style_num_cell(v, "high"), subset=["Cao"])
+        .map(lambda v: _style_num_cell(v, "medium"), subset=["TB"])
+        .map(lambda v: _style_num_cell(v, "low"), subset=["Thấp"])
+        .map(lambda v: _style_num_cell(v, "warn"), subset=["Chờ tay"])
+    )
+
+    col_config: dict[str, Any] = {
+        "STT": st.column_config.NumberColumn("STT", width=55, pinned=True),
+        "Cổng thông tin": st.column_config.TextColumn("Cổng thông tin", width=165, pinned=True),
+        "URL": st.column_config.LinkColumn("Link cổng", width=215),
+        "Trạng thái": st.column_config.TextColumn("Trạng thái", width=130),
+        "Cao": st.column_config.NumberColumn("Cao", width=58),
+        "TB": st.column_config.NumberColumn("TB", width=56),
+        "Thấp": st.column_config.NumberColumn("Thấp", width=62),
+        "Chờ tay": st.column_config.NumberColumn("Chờ tay", width=76),
+        "Quét gần nhất": st.column_config.TextColumn("Quét gần nhất", width=135),
+        "Ghi chú": st.column_config.TextColumn("Ghi chú", width=180),
+    }
+    for cname in run_col_names:
+        col_config[cname] = st.column_config.TextColumn(cname, width=155)
+
+    st.dataframe(
+        styler,
+        column_config=col_config,
+        hide_index=True,
+        width="stretch",
+        height=520,
+    )
+
+    # Compact inline inspector & quick-note editor below the sheet
+    with st.expander("🔍 Xem chi tiết / sửa ghi chú / quét riêng 1 cổng", expanded=False):
+        options = {f"#{r['stt']} — {r['name']} ({r['base_url']})": r for r in filtered}
+        picked_lbl = st.selectbox("Chọn cổng cần xem chi tiết", list(options.keys()), key="mx_pick_portal")
+        picked = options[picked_lbl]
+        pid = int(picked["portal_id"])
+
+        ic1, ic2 = st.columns([3, 1])
+        new_note = ic1.text_input("Ghi chú theo dõi cổng", value=picked.get("note", ""), key=f"mx_note_{pid}")
+        if ic2.button("💾 Lưu ghi chú cổng", key=f"mx_save_note_{pid}", width="stretch"):
+            db.update_portal_note(pid, new_note)
+            st.success(f"Đã lưu ghi chú cho {picked['name']}.")
+            st.rerun()
+
+        if st.button(f"▶ Quét nhanh riêng {picked['name']}", key=f"mx_scan_one_{pid}"):
+            runner = ScanRunner(db=db, reports_dir=paths.reports_dir, lock_path=paths.lock_path, secrets=secrets)
+            try:
+                rid = runner.run_scan(mode="incremental", portal_ids=[pid], triggered_by="ui", notify=False)
+                st.success(f"Hoàn tất đợt quét #{rid} cho {picked['name']}.")
+                st.rerun()
+            except ScanAlreadyRunningError as exc:
+                st.warning(f"Đang có phiên quét khác chạy: {exc}")
+
+        p_findings = db.list_findings({"portal_id": pid})
+        if p_findings:
+            st.markdown(f"**Cảnh báo của {picked['name']} ({len(p_findings)}):**")
+            for pf in p_findings[:20]:
+                st.text(
+                    f"#{pf['id']} [{_SEVERITY_LABELS.get(pf['severity'], pf['severity'])}] "
+                    f"[{_STATUS_LABELS.get(pf['status'], pf['status'])}] {pf['rule_code']} — {pf['url']}"
+                )
+                if pf.get("snippet"):
+                    st.code(pf["snippet"], language=None)
+        else:
+            st.caption("Không có cảnh báo nào cho cổng này.")
+
+    # Bulk Google Sheets-style inline editor for 104 portal configs & notes
+    with st.expander("✏️ Chỉnh sửa hàng loạt dạng bảng tính (Bật/Tắt, Trang/đợt, Delay, Ghi chú)", expanded=False):
+        edit_df = pd.DataFrame(
             [
                 {
-                    "Đợt": r["id"],
-                    "Bắt đầu": r["started_at"],
-                    "Chế độ": r["mode"],
-                    "Nguồn": r["triggered_by"],
-                    "Trạng thái": r["status"],
-                    "Trang HTML": r["pages_scanned"],
-                    "File": r["files_scanned"],
-                    "Cảnh báo mới": r["findings_new"],
-                    "Nghi đã gỡ": r["findings_removed_suspected"],
-                    "PDF scan": r["needs_ocr_count"],
-                    "Lỗi": r["errors_count"],
+                    "ID": r["portal_id"],
+                    "Cổng thông tin": r["name"],
+                    "Bật": bool(r["enabled"]),
+                    "Trang/đợt": int(r["incremental_max_pages"]),
+                    "Delay (s)": float(r["rate_limit_sec"]),
+                    "Ghi chú": str(r["note"]),
                 }
-                for r in runs
-            ],
-            use_container_width=True,
-            hide_index=True,
+                for r in filtered
+            ]
         )
-    else:
-        st.info("Chưa có đợt quét nào. Hãy thêm cổng thông tin và từ khóa rồi chạy rà soát.")
+        edited = st.data_editor(
+            edit_df,
+            disabled=["ID", "Cổng thông tin"],
+            hide_index=True,
+            width="stretch",
+            height=360,
+            key="mx_bulk_editor",
+            column_config={
+                "ID": st.column_config.NumberColumn("ID", width="small"),
+                "Bật": st.column_config.CheckboxColumn("Bật", width="small"),
+                "Trang/đợt": st.column_config.NumberColumn("Trang/đợt", min_value=1, max_value=500, step=1, width="small"),
+                "Delay (s)": st.column_config.NumberColumn("Delay (s)", min_value=0.0, max_value=30.0, step=0.5, width="small"),
+                "Ghi chú": st.column_config.TextColumn("Ghi chú", width="large"),
+            },
+        )
+        if st.button("💾 Lưu thay đổi hàng loạt", type="primary", key="mx_bulk_save"):
+            changed = 0
+            orig_by_id = {int(r["portal_id"]): r for r in filtered}
+            for row in edited.to_dict("records"):
+                pid = int(row["ID"])
+                orig = orig_by_id[pid]
+                if (
+                    bool(row["Bật"]) != bool(orig["enabled"])
+                    or int(row["Trang/đợt"]) != int(orig["incremental_max_pages"])
+                    or float(row["Delay (s)"]) != float(orig["rate_limit_sec"])
+                    or str(row["Ghi chú"] or "") != str(orig["note"])
+                ):
+                    portal_full = db.get_portal(pid)
+                    if portal_full:
+                        db.upsert_portal(
+                            {
+                                **portal_full,
+                                "enabled": bool(row["Bật"]),
+                                "incremental_max_pages": int(row["Trang/đợt"]),
+                                "rate_limit_sec": float(row["Delay (s)"]),
+                                "note": str(row["Ghi chú"] or ""),
+                            }
+                        )
+                        changed += 1
+            st.success(f"Đã cập nhật {changed} cổng thông tin.")
+            st.rerun()
 
 
-def _render_findings(db: Database, paths) -> None:
-    st.subheader("Cảnh báo & Xử lý khắc phục")
+def _render_findings_sheet(db: Database, paths) -> None:
     portals = db.list_portals(enabled_only=False)
-    portal_opts = {"Tất cả": None} | {f"{p['name']} (#{p['id']})": p["id"] for p in portals}
+    portal_opts = {"Tất cả cổng": None} | {f"{p['name']} (#{p['id']})": p["id"] for p in portals}
     runs = db.list_scan_runs(limit=30)
     run_opts = {"Tất cả đợt": None} | {f"#{r['id']} ({r['started_at'][:10]})": r["id"] for r in runs}
 
-    f1, f2, f3, f4, f5 = st.columns(5)
-    status_sel = f1.selectbox("Trạng thái", ["Tất cả", "new", "investigating", "false_positive", "resolved"], format_func=lambda x: _STATUS_LABELS.get(x, x))
-    sev_sel = f2.selectbox("Mức độ", ["Tất cả", "high", "medium", "low"], format_func=lambda x: _SEVERITY_LABELS.get(x, x))
-    portal_label = f3.selectbox("Cổng thông tin", list(portal_opts.keys()))
-    run_label = f4.selectbox("Đợt quét", list(run_opts.keys()))
-    removed_only = f5.checkbox("Chỉ mục nghi đã gỡ", value=False)
-
-    filters = {
-        "status": None if status_sel == "Tất cả" else status_sel,
-        "severity": None if sev_sel == "Tất cả" else sev_sel,
-        "portal_id": portal_opts[portal_label],
-        "scan_run_id": run_opts[run_label],
-        "removed_only": removed_only,
-    }
-    rows = db.list_findings(filters)
-    st.write(f"Tìm thấy **{len(rows)}** cảnh báo.")
-
+    f1, f2, f3, f4, f5, f6 = st.columns([1.2, 1.0, 1.5, 1.2, 1.0, 1.3])
+    status_sel = f1.selectbox(
+        "Trạng thái",
+        ["Tất cả", "new", "investigating", "false_positive", "resolved"],
+        format_func=lambda x: _STATUS_LABELS.get(x, x),
+        key="fs_st",
+    )
+    sev_sel = f2.selectbox(
+        "Mức độ",
+        ["Tất cả", "high", "medium", "low"],
+        format_func=lambda x: _SEVERITY_LABELS.get(x, x),
+        key="fs_sev",
+    )
+    portal_label = f3.selectbox("Cổng", list(portal_opts.keys()), key="fs_pt")
+    run_label = f4.selectbox("Đợt quét", list(run_opts.keys()), key="fs_run")
+    removed_only = f5.checkbox("Nghi đã gỡ", value=False, key="fs_rem")
     if runs:
-        latest_run = runs[0]
-        dl_col1, dl_col2, dl_col3 = st.columns([1, 1, 2])
-        xlsx_path = Path(latest_run["report_xlsx_path"]) if latest_run.get("report_xlsx_path") else None
-        html_path = Path(latest_run["report_html_path"]) if latest_run.get("report_html_path") else None
-        if xlsx_path and xlsx_path.is_file():
-            dl_col1.download_button(
-                "Tải Excel mới nhất",
-                data=xlsx_path.read_bytes(),
-                file_name=xlsx_path.name,
+        latest = runs[0]
+        xp = Path(latest["report_xlsx_path"]) if latest.get("report_xlsx_path") else None
+        if xp and xp.is_file():
+            f6.download_button(
+                "⬇ Báo cáo Excel",
+                data=xp.read_bytes(),
+                file_name=xp.name,
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                width="stretch",
             )
-        if html_path and html_path.is_file():
-            dl_col2.download_button(
-                "Tải HTML offline",
-                data=html_path.read_bytes(),
-                file_name=html_path.name,
+
+    rows = db.list_findings(
+        {
+            "status": None if status_sel == "Tất cả" else status_sel,
+            "severity": None if sev_sel == "Tất cả" else sev_sel,
+            "portal_id": portal_opts[portal_label],
+            "scan_run_id": run_opts[run_label],
+            "removed_only": removed_only,
+        }
+    )
+
+    if not rows:
+        st.info("Chưa có cảnh báo nào khớp bộ lọc.")
+        return
+
+    st.caption(f"Tìm thấy **{len(rows)}** cảnh báo — sửa trực tiếp cột **Trạng thái** và **Ghi chú xử lý** rồi nhấn Lưu.")
+    df = pd.DataFrame(
+        [
+            {
+                "ID": int(f["id"]),
+                "Mức độ": _SEVERITY_LABELS.get(f["severity"], f["severity"]),
+                "Trạng thái": _STATUS_LABELS.get(f["status"], f["status"]),
+                "Nghi gỡ": "⏳ Chờ XN" if f.get("removed_detected_at") else "",
+                "Cổng": f["portal_name"],
+                "Nguồn": f["source_type"],
+                "Mã": f["rule_code"],
+                "Lần": int(f["match_count"]),
+                "URL": f["url"],
+                "Tiêu đề": f.get("page_title", ""),
+                "Trích đoạn": f.get("snippet", ""),
+                "Ghi chú xử lý": f.get("reviewer_note", ""),
+                "Đợt": f.get("scan_run_id") or "",
+            }
+            for f in rows
+        ]
+    )
+    edited = st.data_editor(
+        df,
+        disabled=["ID", "Mức độ", "Nghi gỡ", "Cổng", "Nguồn", "Mã", "Lần", "URL", "Tiêu đề", "Trích đoạn", "Đợt"],
+        hide_index=True,
+        width="stretch",
+        height=490,
+        key="fs_editor",
+        column_config={
+            "ID": st.column_config.NumberColumn("ID", width="small", pinned=True),
+            "Mức độ": st.column_config.TextColumn("Mức độ", width="small", pinned=True),
+            "Trạng thái": st.column_config.SelectboxColumn(
+                "Trạng thái",
+                options=list(_STATUS_LABELS.values()),
+                required=True,
+                width="small",
+            ),
+            "URL": st.column_config.LinkColumn("URL", width="medium"),
+            "Trích đoạn": st.column_config.TextColumn("Trích đoạn ngắn", width="large"),
+            "Ghi chú xử lý": st.column_config.TextColumn("Ghi chú xử lý", width="medium"),
+        },
+    )
+
+    c_save, c_html, c_regen = st.columns([1.4, 1.2, 1.4])
+    if c_save.button("💾 Lưu thay đổi trạng thái cảnh báo", type="primary", width="stretch"):
+        orig_map = {int(r["id"]): r for r in rows}
+        updated = 0
+        for rec in edited.to_dict("records"):
+            fid = int(rec["ID"])
+            new_st = _STATUS_FROM_LABEL.get(rec["Trạng thái"], "new")
+            new_note = str(rec["Ghi chú xử lý"] or "")
+            orig = orig_map[fid]
+            if new_st != orig["status"] or new_note != str(orig.get("reviewer_note", "")):
+                db.update_finding_triage(fid, new_st, new_note)
+                updated += 1
+        st.success(f"Đã lưu cập nhật cho {updated} cảnh báo.")
+        st.rerun()
+    if runs:
+        hp = Path(runs[0]["report_html_path"]) if runs[0].get("report_html_path") else None
+        if hp and hp.is_file():
+            c_html.download_button(
+                "⬇ Báo cáo HTML offline",
+                data=hp.read_bytes(),
+                file_name=hp.name,
                 mime="text/html",
+                width="stretch",
             )
-        if dl_col3.button("Xuất lại báo cáo đợt mới nhất"):
+        if c_regen.button("🔄 Xuất lại báo cáo đợt mới nhất", width="stretch"):
             store_snips = db.get_settings().get("store_snippets", "true").lower() == "true"
-            xp, hp = export_reports(db, int(latest_run["id"]), paths.reports_dir, store_snippets=store_snips)
-            db.update_scan_run_reports(int(latest_run["id"]), str(xp), str(hp))
-            st.success(f"Đã xuất báo cáo: {xp.name}")
-
-    for item in rows[:100]:
-        rem_tag = " — [Nghi đã gỡ — chờ xác nhận]" if item.get("removed_detected_at") else ""
-        header = (
-            f"#{item['id']} | [{_SEVERITY_LABELS.get(item['severity'], item['severity'])}] "
-            f"[{_STATUS_LABELS.get(item['status'], item['status'])}] "
-            f"{item['portal_name']} — {item['rule_code']} ({item['source_type']}, {item['match_count']} lần){rem_tag}"
-        )
-        with st.expander(header):
-            st.text(f"URL: {item['url']}")
-            if item.get("parent_page_url"):
-                st.text(f"Trang chứa file: {item['parent_page_url']}")
-            if item.get("page_title"):
-                st.text(f"Tiêu đề: {item['page_title']}")
-            if item.get("snippet"):
-                st.code(item["snippet"], language=None)
-            c_st, c_note = st.columns([1, 2])
-            statuses = ["new", "investigating", "false_positive", "resolved"]
-            new_st = c_st.selectbox(
-                "Cập nhật trạng thái",
-                statuses,
-                index=statuses.index(item["status"]) if item["status"] in statuses else 0,
-                format_func=lambda x: _STATUS_LABELS.get(x, x),
-                key=f"f_st_{item['id']}",
-            )
-            new_note = c_note.text_input("Ghi chú xử lý", value=item.get("reviewer_note", ""), key=f"f_note_{item['id']}")
-            if st.button("Lưu xử lý", key=f"f_save_{item['id']}"):
-                db.update_finding_triage(int(item["id"]), new_st, new_note)
-                st.success(f"Đã cập nhật cảnh báo #{item['id']}")
-                st.rerun()
+            xp, hp_new = export_reports(db, int(runs[0]["id"]), paths.reports_dir, store_snippets=store_snips)
+            db.update_scan_run_reports(int(runs[0]["id"]), str(xp), str(hp_new))
+            st.success(f"Đã xuất lại: {xp.name}")
 
 
-def _render_unparsed(db: Database) -> None:
-    st.subheader("Cần kiểm tra thủ công (PDF scan, file lỗi, JS/SPA)")
+def _render_unparsed_sheet(db: Database) -> None:
     u1, u2 = st.columns(2)
     st_filter = u1.selectbox(
         "Trạng thái mục",
@@ -198,31 +604,61 @@ def _render_unparsed(db: Database) -> None:
         status=None if st_filter == "Tất cả" else st_filter,
         reason=None if reason_filter == "Tất cả" else reason_filter,
     )
-    st.write(f"Hiển thị **{len(items)}** mục (đã khử trùng theo cổng/URL/lý do).")
-    for u in items[:100]:
-        label = f"#{u['id']} | [{_REASON_LABELS.get(u['reason'], u['reason'])}] {u['portal_name']} — {u['url']}"
-        with st.expander(label):
-            st.write(f"**Loại:** `{u['source_type']}` | **Chi tiết:** {u['detail']} | **Lần cuối:** {u['last_seen_at']}")
-            if u.get("parent_page_url"):
-                st.write(f"**Trang chứa file:** {u['parent_page_url']}")
-            c_st, c_note = st.columns([1, 2])
-            opts = ["new", "checked", "ignored"]
-            nst = c_st.selectbox(
+    if not items:
+        st.info("Không có mục nào cần kiểm tra thủ công.")
+        return
+
+    df = pd.DataFrame(
+        [
+            {
+                "ID": int(u["id"]),
+                "Cổng": u["portal_name"],
+                "Lý do": _REASON_LABELS.get(u["reason"], u["reason"]),
+                "Loại": u["source_type"],
+                "URL": u["url"],
+                "Chi tiết": u["detail"],
+                "Trạng thái": _UNPARSED_STATUS_LABELS.get(u["status"], u["status"]),
+                "Ghi chú": u.get("reviewer_note", ""),
+                "Lần cuối": str(u["last_seen_at"])[:16].replace("T", " "),
+            }
+            for u in items
+        ]
+    )
+    edited = st.data_editor(
+        df,
+        disabled=["ID", "Cổng", "Lý do", "Loại", "URL", "Chi tiết", "Lần cuối"],
+        hide_index=True,
+        width="stretch",
+        height=460,
+        key="up_editor",
+        column_config={
+            "ID": st.column_config.NumberColumn("ID", width="small", pinned=True),
+            "URL": st.column_config.LinkColumn("URL", width="medium"),
+            "Trạng thái": st.column_config.SelectboxColumn(
                 "Trạng thái",
-                opts,
-                index=opts.index(u["status"]) if u["status"] in opts else 0,
-                format_func=lambda x: _UNPARSED_STATUS_LABELS.get(x, x),
-                key=f"u_st_{u['id']}",
-            )
-            nnote = c_note.text_input("Ghi chú", value=u.get("reviewer_note", ""), key=f"u_note_{u['id']}")
-            if st.button("Lưu mục", key=f"u_save_{u['id']}"):
-                db.update_unparsed_status(int(u["id"]), nst, nnote)
-                st.success(f"Đã cập nhật mục #{u['id']}")
-                st.rerun()
+                options=list(_UNPARSED_STATUS_LABELS.values()),
+                required=True,
+                width="small",
+            ),
+            "Ghi chú": st.column_config.TextColumn("Ghi chú", width="medium"),
+        },
+    )
+    if st.button("💾 Lưu thay đổi mục kiểm tra thủ công", type="primary"):
+        orig_map = {int(u["id"]): u for u in items}
+        updated = 0
+        for rec in edited.to_dict("records"):
+            iid = int(rec["ID"])
+            nst = _UNPARSED_FROM_LABEL.get(rec["Trạng thái"], "new")
+            nnote = str(rec["Ghi chú"] or "")
+            orig = orig_map[iid]
+            if nst != orig["status"] or nnote != str(orig.get("reviewer_note", "")):
+                db.update_unparsed_status(iid, nst, nnote)
+                updated += 1
+        st.success(f"Đã lưu cập nhật cho {updated} mục.")
+        st.rerun()
 
 
-def _render_portals(db: Database) -> None:
-    st.subheader("Danh sách Cổng thông tin điện tử")
+def _render_portals_sheet(db: Database) -> None:
     imp_col, exp_col = st.columns(2)
     uploaded = imp_col.file_uploader("Import Excel danh sách cổng (upsert theo base_url)", type=["xlsx"], key="imp_portals")
     if uploaded is not None and imp_col.button("Thực hiện Import cổng"):
@@ -241,7 +677,7 @@ def _render_portals(db: Database) -> None:
     try:
         export_portals_excel(db, exp_path)
         exp_col.download_button(
-            "Export danh sách cổng (.xlsx)",
+            "⬇ Export danh sách cổng (.xlsx)",
             data=exp_path.read_bytes(),
             file_name="portals_export.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -249,61 +685,97 @@ def _render_portals(db: Database) -> None:
     finally:
         exp_path.unlink(missing_ok=True)
 
-    with st.form("add_portal_form"):
-        st.markdown("##### Thêm / Cập nhật cổng (khớp theo URL gốc)")
-        p_name = st.text_input("Tên cổng")
-        p_url = st.text_input("URL gốc (ví dụ https://example.gov.vn)")
-        c1, c2, c3, c4 = st.columns(4)
-        inc_pages = c1.number_input("Trang tối đa (định kỳ)", min_value=1, max_value=500, value=40)
-        deep_depth = c2.number_input("Độ sâu (quét sâu)", min_value=0, max_value=5, value=2)
-        deep_pages = c3.number_input("Trang tối đa (quét sâu)", min_value=1, max_value=2000, value=100)
-        rate = c4.number_input("Độ trễ giữa request (giây)", min_value=0.0, max_value=30.0, value=1.0, step=0.5)
-        c5, c6, c7 = st.columns(3)
-        enabled = c5.checkbox("Bật quét", value=True)
-        verify_tls = c6.checkbox("Xác minh SSL/TLS", value=True)
-        seed_paths = c7.text_input("Đường dẫn ưu tiên (ngăn cách dấu phẩy)", value="/van-ban, /tin-tuc")
-        allowed_assets = st.text_input("Domain phụ cho tải file đính kèm (tùy chọn, ngăn cách dấu phẩy)")
-        if st.form_submit_button("Lưu cổng thông tin"):
-            if not p_url.strip():
-                st.error("URL gốc không được để trống.")
-            else:
-                db.upsert_portal(
-                    {
-                        "name": p_name.strip() or p_url.strip(),
-                        "base_url": p_url.strip(),
-                        "enabled": enabled,
-                        "incremental_max_pages": int(inc_pages),
-                        "max_depth": int(deep_depth),
-                        "max_pages": int(deep_pages),
-                        "rate_limit_sec": float(rate),
-                        "verify_tls": verify_tls,
-                        "seed_paths": seed_paths,
-                        "allowed_asset_domains": allowed_assets,
-                    }
-                )
-                st.success("Đã lưu cổng thông tin.")
-                st.rerun()
-
     portals = db.list_portals(enabled_only=False)
-    for p in portals:
-        tls_warn = " [CẢNH BÁO: TẮT TLS]" if not p["verify_tls"] else ""
-        state_icon = "Bật" if p["enabled"] else "Tắt"
-        with st.expander(f"#{p['id']} | [{state_icon}] {p['name']} — {p['base_url']}{tls_warn}"):
-            st.write(
-                f"Định kỳ: {p['incremental_max_pages']} trang | Sâu: depth {p['max_depth']}, {p['max_pages']} trang | "
-                f"Delay: {p['rate_limit_sec']}s | Quét gần nhất: {p['last_scanned_at'] or 'Chưa quét'}"
-            )
-            b1, b2 = st.columns(2)
-            if b1.button("Đổi trạng thái Bật/Tắt", key=f"pt_tog_{p['id']}"):
-                db.upsert_portal({**p, "enabled": not p["enabled"]})
-                st.rerun()
-            if b2.button("Xóa cổng", key=f"pt_del_{p['id']}"):
-                db.delete_portal(int(p["id"]))
+    if portals:
+        df = pd.DataFrame(
+            [
+                {
+                    "ID": int(p["id"]),
+                    "Tên cổng": p["name"],
+                    "URL gốc": p["base_url"],
+                    "Bật": bool(p["enabled"]),
+                    "TLS": bool(p["verify_tls"]),
+                    "Trang/đợt": int(p["incremental_max_pages"]),
+                    "Độ sâu": int(p["max_depth"]),
+                    "Max sâu": int(p["max_pages"]),
+                    "Delay (s)": float(p["rate_limit_sec"]),
+                    "Ghi chú": p.get("note", ""),
+                }
+                for p in portals
+            ]
+        )
+        edited = st.data_editor(
+            df,
+            disabled=["ID", "URL gốc"],
+            hide_index=True,
+            width="stretch",
+            height=380,
+            key="pt_editor",
+            column_config={"URL gốc": st.column_config.LinkColumn("URL gốc", width="medium")},
+        )
+        if st.button("💾 Lưu bảng cổng thông tin", type="primary", key="pt_save_tbl"):
+            for rec in edited.to_dict("records"):
+                full = db.get_portal(int(rec["ID"]))
+                if full:
+                    db.upsert_portal(
+                        {
+                            **full,
+                            "name": str(rec["Tên cổng"]),
+                            "enabled": bool(rec["Bật"]),
+                            "verify_tls": bool(rec["TLS"]),
+                            "incremental_max_pages": int(rec["Trang/đợt"]),
+                            "max_depth": int(rec["Độ sâu"]),
+                            "max_pages": int(rec["Max sâu"]),
+                            "rate_limit_sec": float(rec["Delay (s)"]),
+                            "note": str(rec["Ghi chú"] or ""),
+                        }
+                    )
+            st.success("Đã lưu thay đổi danh sách cổng.")
+            st.rerun()
+
+    with st.expander("➕ Thêm / Cập nhật 1 cổng hoặc Xóa cổng"):
+        with st.form("add_portal_form"):
+            p_name = st.text_input("Tên cổng")
+            p_url = st.text_input("URL gốc (ví dụ https://example.gov.vn)")
+            c1, c2, c3, c4 = st.columns(4)
+            inc_pages = c1.number_input("Trang tối đa (định kỳ)", min_value=1, max_value=500, value=40)
+            deep_depth = c2.number_input("Độ sâu (quét sâu)", min_value=0, max_value=5, value=2)
+            deep_pages = c3.number_input("Trang tối đa (quét sâu)", min_value=1, max_value=2000, value=100)
+            rate = c4.number_input("Độ trễ giữa request (giây)", min_value=0.0, max_value=30.0, value=1.0, step=0.5)
+            c5, c6, c7 = st.columns(3)
+            enabled = c5.checkbox("Bật quét", value=True)
+            verify_tls = c6.checkbox("Xác minh SSL/TLS", value=True)
+            seed_paths = c7.text_input("Đường dẫn ưu tiên", value="/van-ban, /tin-tuc")
+            allowed_assets = st.text_input("Domain phụ tải file đính kèm (tùy chọn)")
+            if st.form_submit_button("Lưu cổng thông tin"):
+                if not p_url.strip():
+                    st.error("URL gốc không được để trống.")
+                else:
+                    db.upsert_portal(
+                        {
+                            "name": p_name.strip() or p_url.strip(),
+                            "base_url": p_url.strip(),
+                            "enabled": enabled,
+                            "incremental_max_pages": int(inc_pages),
+                            "max_depth": int(deep_depth),
+                            "max_pages": int(deep_pages),
+                            "rate_limit_sec": float(rate),
+                            "verify_tls": verify_tls,
+                            "seed_paths": seed_paths,
+                            "allowed_asset_domains": allowed_assets,
+                        }
+                    )
+                    st.success("Đã lưu cổng thông tin.")
+                    st.rerun()
+        if portals:
+            del_map = {f"#{p['id']} {p['name']}": int(p["id"]) for p in portals}
+            del_lbl = st.selectbox("Chọn cổng cần xóa", list(del_map.keys()), key="pt_del_pick")
+            if st.button("🗑 Xóa cổng đã chọn", key="pt_del_btn"):
+                db.delete_portal(del_map[del_lbl])
                 st.rerun()
 
 
-def _render_keywords(db: Database) -> None:
-    st.subheader("Bộ từ khóa & Ngoại lệ")
+def _render_keywords_sheet(db: Database) -> None:
     imp_col, exp_col = st.columns(2)
     uploaded = imp_col.file_uploader("Import Excel từ khóa & ngoại lệ (upsert theo rule_code)", type=["xlsx"], key="imp_kw")
     if uploaded is not None and imp_col.button("Thực hiện Import từ khóa"):
@@ -322,7 +794,7 @@ def _render_keywords(db: Database) -> None:
     try:
         export_keywords_excel(db, exp_path)
         exp_col.download_button(
-            "Export từ khóa & ngoại lệ (.xlsx)",
+            "⬇ Export từ khóa & ngoại lệ (.xlsx)",
             data=exp_path.read_bytes(),
             file_name="keywords_export.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -330,7 +802,7 @@ def _render_keywords(db: Database) -> None:
     finally:
         exp_path.unlink(missing_ok=True)
 
-    # Quick live tester
+    # Quick live tester (keeps stable keys for smoke test)
     st.markdown("##### Thử nghiệm nhanh trên văn bản dán tay")
     sample_text = st.text_area("Dán đoạn văn bản để thử bộ từ khóa và ngoại lệ hiện tại", key="quick_test_text")
     src_type = st.selectbox("Loại nguồn giả lập", ["html", "pdf", "docx", "xlsx"], key="quick_test_src")
@@ -355,93 +827,117 @@ def _render_keywords(db: Database) -> None:
             st.info("Không có quy tắc nào khớp.")
         else:
             st.dataframe(
-                [{"Mã": h.rule_code, "Nhãn": h.label, "Mức độ": h.severity, "Số lần": h.match_count, "Trích đoạn": h.snippet} for h in hits],
-                use_container_width=True,
+                pd.DataFrame(
+                    [{"Mã": h.rule_code, "Nhãn": h.label, "Mức độ": h.severity, "Số lần": h.match_count, "Trích đoạn": h.snippet} for h in hits]
+                ),
+                width="stretch",
                 hide_index=True,
             )
 
-    with st.form("add_kw_form"):
-        st.markdown("##### Thêm / Cập nhật từ khóa (upsert theo mã quy tắc)")
-        k1, k2, k3 = st.columns(3)
-        rule_code = k1.text_input("Mã quy tắc (ví dụ BM-01)")
-        label = k2.text_input("Tên hiển thị")
-        pattern = k3.text_input("Từ khóa / Pattern")
-        k4, k5, k6, k7 = st.columns(4)
-        match_type = k4.selectbox("Kiểu khớp", ["exact", "phrase", "regex"])
-        severity = k5.selectbox("Mức độ", ["high", "medium", "low"])
-        scope = k6.selectbox("Phạm vi", ["all", "html", "attachment"])
-        accent_sens = k7.checkbox("Phân biệt dấu", value=True)
-        k8, k9 = st.columns(2)
-        case_sens = k8.checkbox("Phân biệt HOA/thường", value=False)
-        kw_note = k9.text_input("Ghi chú quy tắc")
-        if st.form_submit_button("Lưu từ khóa"):
-            if not rule_code.strip() or not pattern.strip():
-                st.error("Cần nhập mã quy tắc và pattern.")
-            elif match_type == "regex" and not validate_regex(pattern)[0]:
-                st.error(f"Regex không hợp lệ: {validate_regex(pattern)[1]}")
-            else:
-                db.upsert_keyword(
+    keywords = db.list_keywords(enabled_only=False)
+    if keywords:
+        st.markdown("##### Bảng từ khóa hiện có")
+        st.dataframe(
+            pd.DataFrame(
+                [
                     {
-                        "rule_code": rule_code.strip(),
-                        "label": label.strip() or rule_code.strip(),
-                        "pattern": pattern,
-                        "match_type": match_type,
-                        "severity": severity,
-                        "target_scope": scope,
-                        "accent_sensitive": accent_sens,
-                        "case_sensitive": case_sens,
-                        "enabled": True,
-                        "note": kw_note,
+                        "Mã": k["rule_code"],
+                        "Tên hiển thị": k["label"],
+                        "Pattern": k["pattern"],
+                        "Kiểu": k["match_type"],
+                        "Mức độ": _SEVERITY_LABELS.get(k["severity"], k["severity"]),
+                        "Phạm vi": k["target_scope"],
+                        "Bật": bool(k["enabled"]),
+                        "Ghi chú": k["note"],
                     }
-                )
-                st.success("Đã lưu từ khóa.")
-                st.rerun()
-
-    st.markdown("##### Từ khóa hiện có")
-    for k in db.list_keywords(enabled_only=False):
-        c1, c2 = st.columns([5, 1])
-        c1.write(
-            f"**{k['rule_code']}** ({k['severity']}, `{k['match_type']}`, scope=`{k['target_scope']}`): "
-            f"{k['label']} — `{k['pattern']}`"
+                    for k in keywords
+                ]
+            ),
+            width="stretch",
+            hide_index=True,
         )
-        if c2.button("Xóa", key=f"kw_del_{k['id']}"):
-            db.delete_keyword(int(k["id"]))
-            st.rerun()
 
-    with st.form("add_ex_form"):
-        st.markdown("##### Thêm cụm ngoại lệ (giảm báo nhầm trong cửa sổ ±80 ký tự)")
-        ex_phrase = st.text_input("Cụm từ ngoại lệ")
-        ex_note = st.text_input("Ghi chú ngoại lệ")
-        ex_regex = st.checkbox("Là Regex", value=False)
-        if st.form_submit_button("Lưu ngoại lệ"):
-            if not ex_phrase.strip():
-                st.error("Cụm ngoại lệ không được để trống.")
-            elif ex_regex and not validate_regex(ex_phrase)[0]:
-                st.error(f"Regex không hợp lệ: {validate_regex(ex_phrase)[1]}")
-            else:
-                db.upsert_exclusion({"phrase": ex_phrase.strip(), "is_regex": ex_regex, "enabled": True, "note": ex_note})
-                st.success("Đã lưu ngoại lệ.")
-                st.rerun()
+    exclusions = db.list_exclusions(enabled_only=False)
+    if exclusions:
+        st.markdown("##### Bảng ngoại lệ (giảm báo nhầm)")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {"Cụm ngoại lệ": e["phrase"], "Áp dụng cho": e.get("keyword_rule_code") or "Toàn cục", "Regex": bool(e["is_regex"]), "Bật": bool(e["enabled"]), "Ghi chú": e["note"]}
+                    for e in exclusions
+                ]
+            ),
+            width="stretch",
+            hide_index=True,
+        )
 
-    for e in db.list_exclusions(enabled_only=False):
-        ec1, ec2 = st.columns([5, 1])
-        ec1.write(f"`{e['phrase']}` — {e['note']}")
-        if ec2.button("Xóa", key=f"ex_del_{e['id']}"):
-            db.delete_exclusion(int(e["id"]))
-            st.rerun()
+    with st.expander("➕ Thêm / Sửa / Xóa từ khóa và ngoại lệ"):
+        with st.form("add_kw_form"):
+            k1, k2, k3 = st.columns(3)
+            rule_code = k1.text_input("Mã quy tắc (ví dụ BM-01)")
+            label = k2.text_input("Tên hiển thị")
+            pattern = k3.text_input("Từ khóa / Pattern")
+            k4, k5, k6, k7 = st.columns(4)
+            match_type = k4.selectbox("Kiểu khớp", ["exact", "phrase", "regex"])
+            severity = k5.selectbox("Mức độ", ["high", "medium", "low"])
+            scope = k6.selectbox("Phạm vi", ["all", "html", "attachment"])
+            accent_sens = k7.checkbox("Phân biệt dấu", value=True)
+            k8, k9 = st.columns(2)
+            case_sens = k8.checkbox("Phân biệt HOA/thường", value=False)
+            kw_note = k9.text_input("Ghi chú quy tắc")
+            if st.form_submit_button("Lưu từ khóa"):
+                if not rule_code.strip() or not pattern.strip():
+                    st.error("Cần nhập mã quy tắc và pattern.")
+                elif match_type == "regex" and not validate_regex(pattern)[0]:
+                    st.error(f"Regex không hợp lệ: {validate_regex(pattern)[1]}")
+                else:
+                    db.upsert_keyword(
+                        {
+                            "rule_code": rule_code.strip(),
+                            "label": label.strip() or rule_code.strip(),
+                            "pattern": pattern,
+                            "match_type": match_type,
+                            "severity": severity,
+                            "target_scope": scope,
+                            "accent_sensitive": accent_sens,
+                            "case_sensitive": case_sens,
+                            "enabled": True,
+                            "note": kw_note,
+                        }
+                    )
+                    st.success("Đã lưu từ khóa.")
+                    st.rerun()
+        with st.form("add_ex_form"):
+            ex_phrase = st.text_input("Cụm từ ngoại lệ")
+            ex_note = st.text_input("Ghi chú ngoại lệ")
+            ex_regex = st.checkbox("Là Regex", value=False)
+            if st.form_submit_button("Lưu ngoại lệ"):
+                if not ex_phrase.strip():
+                    st.error("Cụm ngoại lệ không được để trống.")
+                elif ex_regex and not validate_regex(ex_phrase)[0]:
+                    st.error(f"Regex không hợp lệ: {validate_regex(ex_phrase)[1]}")
+                else:
+                    db.upsert_exclusion({"phrase": ex_phrase.strip(), "is_regex": ex_regex, "enabled": True, "note": ex_note})
+                    st.success("Đã lưu ngoại lệ.")
+                    st.rerun()
 
 
 def _render_run_and_settings(db: Database, paths, secrets) -> None:
-    st.subheader("Chạy rà soát ngay & Cài đặt hệ thống")
     portals = db.list_portals(enabled_only=False)
     portal_map = {f"#{p['id']} {p['name']}": int(p["id"]) for p in portals}
+    runs = db.list_scan_runs(limit=30)
 
-    mode = st.radio("Chế độ quét", ["incremental", "deep"], format_func=lambda x: "Định kỳ (nhanh, lưu vết)" if x == "incremental" else "Quét sâu", horizontal=True)
+    mode = st.radio(
+        "Chế độ quét",
+        ["incremental", "deep"],
+        format_func=lambda x: "Định kỳ (nhanh, lưu vết)" if x == "incremental" else "Quét sâu",
+        horizontal=True,
+    )
     selected_labels = st.multiselect("Chọn cổng cụ thể (để trống = tất cả cổng đang bật)", list(portal_map.keys()))
     force_rescan = st.checkbox("Quét lại cưỡng bức (--force-rescan, dùng sau khi đổi bộ từ khóa)", value=False)
     do_notify = st.checkbox("Gửi thông báo sau khi quét (nếu đã bật trong Cài đặt)", value=True)
 
-    if st.button("Bắt đầu rà soát", type="primary"):
+    if st.button("▶ Bắt đầu rà soát", type="primary"):
         progress_bar = st.progress(0.0, text="Đang khởi tạo...")
         log_box = st.empty()
         lines: list[str] = []
@@ -466,6 +962,32 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
             st.success(f"Hoàn tất đợt quét #{run_id}!")
         except ScanAlreadyRunningError as exc:
             st.warning(f"Đang có phiên quét khác chạy: {exc}")
+
+    if runs:
+        st.markdown("##### Lịch sử các đợt quét")
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "Đợt": r["id"],
+                        "Bắt đầu": str(r["started_at"])[:19].replace("T", " "),
+                        "Chế độ": r["mode"],
+                        "Nguồn": r["triggered_by"],
+                        "Trạng thái": r["status"],
+                        "Tổng cổng": r["portals_total"],
+                        "Trang HTML": r["pages_scanned"],
+                        "File": r["files_scanned"],
+                        "Cảnh báo mới": r["findings_new"],
+                        "Nghi đã gỡ": r["findings_removed_suspected"],
+                        "PDF scan": r["needs_ocr_count"],
+                        "Lỗi": r["errors_count"],
+                    }
+                    for r in runs
+                ]
+            ),
+            width="stretch",
+            hide_index=True,
+        )
 
     st.divider()
     st.markdown("##### Cài đặt vận hành & Cảnh báo (không lưu mật khẩu/token trong SQLite)")
@@ -536,31 +1058,32 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="Rà soát từ khóa BMNN", layout="wide")
-    st.title("Hệ thống rà soát từ khóa BMNN trên Cổng thông tin điện tử")
-    st.caption("Vận hành cục bộ (127.0.0.1) — Không đẩy dữ liệu, từ khóa hay báo cáo lên repo Git công khai.")
+    st.set_page_config(page_title="Bảng rà soát BMNN — 104 Cổng", layout="wide")
+    st.markdown(_SHEETS_CSS, unsafe_allow_html=True)
 
     paths, db, secrets = _init_runtime()
+    _render_header(db)
+
     tabs = st.tabs(
         [
-            "Tổng quan",
+            "Ma trận 104 Cổng",
             "Cảnh báo & Xử lý",
-            "Cần kiểm tra thủ công",
+            "Kiểm tra thủ công",
             "Danh sách cổng",
-            "Bộ từ khóa & Ngoại lệ",
-            "Chạy rà soát & Cài đặt",
+            "Từ khóa & Ngoại lệ",
+            "Chạy quét & Cài đặt",
         ]
     )
     with tabs[0]:
-        _render_overview(db)
+        _render_matrix_sheet(db, paths, secrets)
     with tabs[1]:
-        _render_findings(db, paths)
+        _render_findings_sheet(db, paths)
     with tabs[2]:
-        _render_unparsed(db)
+        _render_unparsed_sheet(db)
     with tabs[3]:
-        _render_portals(db)
+        _render_portals_sheet(db)
     with tabs[4]:
-        _render_keywords(db)
+        _render_keywords_sheet(db)
     with tabs[5]:
         _render_run_and_settings(db, paths, secrets)
 

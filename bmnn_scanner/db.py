@@ -213,6 +213,7 @@ class Database:
                     allowed_asset_domains TEXT NOT NULL DEFAULT '[]',
                     seed_paths TEXT NOT NULL DEFAULT '[]',
                     last_scanned_at TEXT,
+                    note TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
 
@@ -312,12 +313,27 @@ class Database:
                     UNIQUE (portal_id, url, reason)
                 );
 
+                CREATE TABLE IF NOT EXISTS scan_run_portals (
+                    scan_run_id INTEGER NOT NULL REFERENCES scan_runs(id) ON DELETE CASCADE,
+                    portal_id INTEGER NOT NULL REFERENCES portals(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL DEFAULT 'ok',
+                    pages_scanned INTEGER NOT NULL DEFAULT 0,
+                    files_scanned INTEGER NOT NULL DEFAULT 0,
+                    findings_new INTEGER NOT NULL DEFAULT 0,
+                    errors_count INTEGER NOT NULL DEFAULT 0,
+                    needs_ocr_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (scan_run_id, portal_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS settings (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
                 """
             )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(portals)").fetchall()}
+            if "note" not in cols:
+                conn.execute("ALTER TABLE portals ADD COLUMN note TEXT NOT NULL DEFAULT ''")
             for key, value in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -367,6 +383,7 @@ class Database:
         d["verify_tls"] = bool(d["verify_tls"])
         d["allowed_asset_domains"] = json.loads(d["allowed_asset_domains"] or "[]")
         d["seed_paths"] = json.loads(d["seed_paths"] or "[]")
+        d["note"] = d.get("note") or ""
         return d
 
     def upsert_portal(self, data: dict[str, Any]) -> int:
@@ -387,7 +404,8 @@ class Database:
                         rate_limit_sec = ?,
                         verify_tls = ?,
                         allowed_asset_domains = ?,
-                        seed_paths = ?
+                        seed_paths = ?,
+                        note = ?
                     WHERE id = ?
                     """,
                     (
@@ -401,6 +419,7 @@ class Database:
                         int(bool(data.get("verify_tls", existing["verify_tls"]))),
                         self._json_list(data.get("allowed_asset_domains", existing["allowed_asset_domains"])),
                         self._json_list(data.get("seed_paths", existing["seed_paths"])),
+                        str(data.get("note", existing["note"] if "note" in existing.keys() else "")),
                         existing["id"],
                     ),
                 )
@@ -888,3 +907,197 @@ class Database:
                 "UPDATE unparsed_items SET status = ?, reviewer_note = ? WHERE id = ?",
                 (status, reviewer_note, item_id),
             )
+
+    def update_portal_note(self, portal_id: int, note: str) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute("UPDATE portals SET note = ? WHERE id = ?", (str(note), int(portal_id)))
+
+    def record_scan_run_portal(self, run_id: int, portal_id: int, data: dict[str, Any]) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO scan_run_portals (
+                    scan_run_id, portal_id, status, pages_scanned, files_scanned,
+                    findings_new, errors_count, needs_ocr_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scan_run_id, portal_id) DO UPDATE SET
+                    status = excluded.status,
+                    pages_scanned = excluded.pages_scanned,
+                    files_scanned = excluded.files_scanned,
+                    findings_new = excluded.findings_new,
+                    errors_count = excluded.errors_count,
+                    needs_ocr_count = excluded.needs_ocr_count
+                """,
+                (
+                    int(run_id),
+                    int(portal_id),
+                    str(data.get("status", "ok")),
+                    int(data.get("pages_scanned", 0)),
+                    int(data.get("files_scanned", 0)),
+                    int(data.get("findings_new", 0)),
+                    int(data.get("errors_count", 0)),
+                    int(data.get("needs_ocr_count", 0)),
+                ),
+            )
+
+    def list_scan_run_portals(self, run_id: int | None = None) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            if run_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM scan_run_portals WHERE scan_run_id = ? ORDER BY portal_id ASC",
+                    (int(run_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM scan_run_portals ORDER BY scan_run_id DESC, portal_id ASC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def _format_run_cell(
+        counts: dict[str, int] | None,
+        tracked: dict[str, Any] | None,
+        run_is_full: bool,
+    ) -> str:
+        parts: list[str] = []
+        if counts:
+            if counts.get("high", 0):
+                parts.append(f"🔴 {counts['high']} Cao")
+            if counts.get("medium", 0):
+                parts.append(f"🟡 {counts['medium']} TB")
+            if counts.get("low", 0):
+                parts.append(f"🔵 {counts['low']} Thấp")
+        if tracked is not None:
+            if tracked.get("status") == "failed":
+                return "❌ Lỗi kết nối"
+            errs = int(tracked.get("errors_count", 0))
+            ocr = int(tracked.get("needs_ocr_count", 0))
+            if parts:
+                if errs > 0:
+                    parts.append(f"⚠ {errs} lỗi")
+                if ocr > 0:
+                    parts.append(f"📷 {ocr} scan")
+                return " · ".join(parts)
+            if errs > 0:
+                return f"⚠️ {errs} lỗi"
+            if ocr > 0:
+                return f"📷 {ocr} scan"
+            return "✅ Sạch"
+        if parts:
+            return " · ".join(parts)
+        return "✅ Sạch" if run_is_full else "—"
+
+    def build_portal_run_matrix(
+        self,
+        max_runs: int = 12,
+        newest_first: bool = True,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Build Google Sheets-style matrix: 104 portal rows x per-run status columns."""
+        portals = self.list_portals(enabled_only=False)
+        enabled_total = sum(1 for p in portals if p["enabled"])
+        runs = self.list_scan_runs(limit=max(1, int(max_runs)))
+        if not newest_first:
+            runs = list(reversed(runs))
+        run_ids = [int(r["id"]) for r in runs]
+
+        with self._lock, self._conn() as conn:
+            open_stats: dict[int, dict[str, int]] = {}
+            for r in conn.execute(
+                """
+                SELECT portal_id, severity, COUNT(*) AS cnt,
+                       SUM(CASE WHEN removed_detected_at IS NOT NULL THEN 1 ELSE 0 END) AS rem_cnt
+                FROM findings
+                WHERE status IN ('new', 'investigating')
+                GROUP BY portal_id, severity
+                """
+            ).fetchall():
+                pid = int(r["portal_id"])
+                slot = open_stats.setdefault(pid, {"high": 0, "medium": 0, "low": 0, "rem": 0})
+                slot[str(r["severity"])] = int(r["cnt"])
+                slot["rem"] += int(r["rem_cnt"] or 0)
+
+            unparsed_counts: dict[int, int] = {
+                int(r["portal_id"]): int(r["cnt"])
+                for r in conn.execute(
+                    "SELECT portal_id, COUNT(*) AS cnt FROM unparsed_items WHERE status = 'new' GROUP BY portal_id"
+                ).fetchall()
+            }
+
+            run_finding_counts: dict[tuple[int, int], dict[str, int]] = {}
+            if run_ids:
+                ph = ",".join("?" for _ in run_ids)
+                for r in conn.execute(
+                    f"SELECT scan_run_id, portal_id, severity, COUNT(*) AS cnt FROM findings WHERE scan_run_id IN ({ph}) GROUP BY scan_run_id, portal_id, severity",
+                    run_ids,
+                ).fetchall():
+                    key = (int(r["scan_run_id"]), int(r["portal_id"]))
+                    slot = run_finding_counts.setdefault(key, {"high": 0, "medium": 0, "low": 0})
+                    slot[str(r["severity"])] = int(r["cnt"])
+
+                tracked_map: dict[tuple[int, int], dict[str, Any]] = {
+                    (int(r["scan_run_id"]), int(r["portal_id"])): dict(r)
+                    for r in conn.execute(
+                        f"SELECT * FROM scan_run_portals WHERE scan_run_id IN ({ph})",
+                        run_ids,
+                    ).fetchall()
+                }
+            else:
+                tracked_map = {}
+
+        rows: list[dict[str, Any]] = []
+        for idx, p in enumerate(portals, start=1):
+            pid = int(p["id"])
+            oslot = open_stats.get(pid, {"high": 0, "medium": 0, "low": 0, "rem": 0})
+            oh, om, ol, orem = oslot["high"], oslot["medium"], oslot["low"], oslot["rem"]
+            otot = oh + om + ol
+            up_n = unparsed_counts.get(pid, 0)
+
+            if not p["enabled"]:
+                status_summary = "⏸ Tắt"
+            elif oh > 0:
+                status_summary = "🔴 Cần xử lý"
+            elif om > 0:
+                status_summary = "🟡 Theo dõi"
+            elif ol > 0:
+                status_summary = "🔵 Mức thấp"
+            elif up_n > 0:
+                status_summary = "⚠️ Chờ kiểm tra"
+            elif p.get("last_scanned_at"):
+                status_summary = "✅ Sạch"
+            else:
+                status_summary = "⏳ Chưa quét"
+
+            run_cells: dict[int, str] = {}
+            for r in runs:
+                rid = int(r["id"])
+                is_full = enabled_total > 0 and int(r.get("portals_total", 0)) >= enabled_total
+                run_cells[rid] = self._format_run_cell(
+                    run_finding_counts.get((rid, pid)),
+                    tracked_map.get((rid, pid)),
+                    run_is_full=is_full,
+                )
+
+            rows.append(
+                {
+                    "stt": idx,
+                    "portal_id": pid,
+                    "name": p["name"],
+                    "base_url": p["base_url"],
+                    "enabled": bool(p["enabled"]),
+                    "verify_tls": bool(p["verify_tls"]),
+                    "incremental_max_pages": int(p["incremental_max_pages"]),
+                    "rate_limit_sec": float(p["rate_limit_sec"]),
+                    "status_summary": status_summary,
+                    "open_total": otot,
+                    "open_high": oh,
+                    "open_medium": om,
+                    "open_low": ol,
+                    "removed_suspected": orem,
+                    "unparsed_new": up_n,
+                    "last_scanned_at": p.get("last_scanned_at") or "",
+                    "note": p.get("note") or "",
+                    "runs": run_cells,
+                }
+            )
+
+        return runs, rows
