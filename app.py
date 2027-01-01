@@ -238,7 +238,7 @@ def _render_matrix_sheet(db: Database, paths, secrets) -> None:
     tb1.markdown('<div class="gs-fx-bar">fx</div>', unsafe_allow_html=True)
     search_q = tb2.text_input(
         "Tìm kiếm",
-        placeholder="Tìm tên xã/phường, URL, ghi chú...",
+        placeholder="Tìm tên cơ quan/đơn vị, URL, ghi chú...",
         label_visibility="collapsed",
         key="mx_search",
     )
@@ -1058,7 +1058,7 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
 
 
 def main() -> None:
-    st.set_page_config(page_title="Bảng rà soát BMNN — 104 Cổng", layout="wide")
+    st.set_page_config(page_title="Bảng rà soát BMNN — Cổng TTĐT", layout="wide")
     st.markdown(_SHEETS_CSS, unsafe_allow_html=True)
 
     paths, db, secrets = _init_runtime()
@@ -1066,7 +1066,7 @@ def main() -> None:
 
     tabs = st.tabs(
         [
-            "Ma trận 104 Cổng",
+            "Ma trận Cổng thông tin",
             "Cảnh báo & Xử lý",
             "Kiểm tra thủ công",
             "Danh sách cổng",

@@ -14,7 +14,7 @@ def test_app_renders_all_six_sections_and_quick_tester(tmp_path: Path, monkeypat
 
     labels = [t.label for t in at.tabs]
     expected = [
-        "Ma trận 104 Cổng",
+        "Ma trận Cổng thông tin",
         "Cảnh báo & Xử lý",
         "Kiểm tra thủ công",
         "Danh sách cổng",
