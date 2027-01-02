@@ -7,7 +7,7 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -39,7 +39,7 @@ def canonicalize_url(
     base_url: str | None = None,
     preserve_trailing_slash: bool = False,
 ) -> str | None:
-    """Resolve, strip fragments/tracking query params, normalize host/port/slash, and sort query."""
+    """Resolve, strip fragments/tracking query params, normalize host/port/slash/percent-encoding, and sort query."""
     cleaned = (raw_url or "").strip()
     if not cleaned:
         return None
@@ -59,6 +59,10 @@ def canonicalize_url(
     netloc = host if (port is None or default_port) else f"{host}:{port}"
 
     path = parts.path or "/"
+    path = "/".join(
+        quote(unquote(seg), safe=":@!$&'()*+,;=-._~")
+        for seg in path.split("/")
+    )
     if path != "/" and not preserve_trailing_slash:
         path = path.rstrip("/") or "/"
 

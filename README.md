@@ -14,6 +14,7 @@ Công cụ chạy **nội bộ trên máy tính cá nhân** (Windows / Linux, 1 
   - *Tầng 2 (`BM-15`..`BM-24`):* Luật tổ hợp ngữ cảnh 2 vế theo **8 trục nội dung cốt lõi** (Đảng/BCĐ 35, Tổ chức cán bộ & BVCTNB, lộ danh tính người tố cáo, thanh tra/kiểm toán/tố tụng đặc biệt, tác chiến phòng thủ/điểm nóng ANTT, bản vẽ kỹ thuật trụ sở/kho trọng yếu, tài chính QP-AN/dự trữ/tranh chấp quốc tế, bản đồ nguyên thủy/KH&CN chiến lược, đề thi chưa công khai, y tế/cốt cán tôn giáo–dân tộc).
   - *Tầng 4 (Lọc ngữ cảnh công khai):* Tự động hạ mức ưu tiên (không bỏ qua) đối với trang tuyên truyền/tập huấn Luật Bảo vệ BMNN, quy chế quản lý văn bản mật công khai hoặc chuyên mục lấy ý kiến góp ý dự thảo VBQPPL, trong khi giữ nguyên mức **Cao** cho số ký hiệu mật (`BM-14`) và thông tin người tố cáo (`BM-17`).
 - So khớp tiếng Việt chuẩn `NFC`, tách rõ `exact` (đứng độc lập — giảm báo nhầm nhãn `"MẬT"`), `phrase`, và `regex`; hỗ trợ không phân biệt dấu (`đ`/`d`) và **ngoại lệ cục bộ ±80 ký tự**. Bộ mẫu [keywords_example.xlsx](templates/keywords_example.xlsx) và lệnh `seed-bmnn-rules` luôn đồng bộ với `bmnn_scanner/rule_pack.py`.
+- **Cơ chế bỏ qua tài liệu đã quét 3 lớp (`skip_scanned_mode`):** Mặc định ở chế độ `strict`, các đợt rà soát sau bỏ qua hoàn toàn (0 HTTP, 0 OCR) bài viết chi tiết HTML và tệp đính kèm đã quét thành công trước đó (trong khi vẫn quét trang chủ/chuyên mục để phát hiện tài liệu mới và vẫn kiểm tra nhẹ các cảnh báo đang mở); bổ sung mã băm nhị phân `raw_sha256` + bộ đệm OCR dùng chung giữa các cổng (`scanned_blobs`) và tùy chọn `etag_check` / `off` cùng nút/lệnh xóa lịch sử `clear-history`.
 - Hai chế độ quét: **định kỳ (`incremental`)** ưu tiên link văn bản/tệp đính kèm theo hàng đợi ưu tiên, kiểm tra `base_url` trước rồi mới đọc `seed_paths`/sitemap/RSS, hỗ trợ fallback Chrome headless cho trang SPA (`enable_js_render_fallback`), kiểm tra lại cảnh báo đang mở (gắn cờ *"Nghi đã gỡ — chờ xác nhận"* khi trả `404`/`410` hoặc sửa nội dung tại chỗ `200 OK`), và **quét sâu (`deep`)**, kèm cờ `--force-rescan` và `--ocr`.
 - Xuất báo cáo cục bộ **Excel (`.xlsx`, chống formula injection)** và **HTML offline tự chứa (chống XSS)**; tự dọn báo cáo cũ theo `report_retention_days` (mặc định `90` ngày, `0` = không xóa).
 - Tùy chọn gửi cảnh báo nhanh qua **Email SMTP / Telegram Bot** (mặc định tắt): **kèm URL gốc** (`notify_include_url = true`), **ẩn từ khóa gốc** (`notify_redact_keyword = true`), **không bao giờ** gửi trích đoạn (`snippet`) hay file báo cáo đính kèm.
@@ -62,7 +63,7 @@ Trên giao diện dạng bảng tính có các sheet chính:
 3. **Cần kiểm tra thủ công:** Duyệt PDF scan chưa OCR và file lỗi đã khử trùng.
 4. **Danh sách cổng:** Thêm/sửa/bật/tắt, cấu hình `verify_tls`/`seed_paths`/`allowed_asset_domains`, Import/Export Excel (`upsert` theo `base_url`).
 5. **Bộ từ khóa & Ngoại lệ:** Nút 1-chạm nạp bộ **24 quy tắc 33 danh mục BMNN**, dán văn bản để thử nghiệm nhanh, Import/Export Excel (`upsert` theo `rule_code`).
-6. **Chạy rà soát & Cài đặt:** Chạy quét trực tiếp, nút **chạy OCR cho toàn bộ PDF scan tồn đọng**, bật/tắt OCR tiếng Việt, Tầng 4 hạ mức ngữ cảnh công khai, Chrome headless SPA, thông báo Email/Telegram.
+6. **Chạy rà soát & Cài đặt:** Chạy quét trực tiếp, nút **chạy OCR cho toàn bộ PDF scan tồn đọng**, cấu hình chế độ **bỏ qua tài liệu đã quét (`strict`/`etag_check`/`off`)** & **xóa lịch sử đã quét**, bật/tắt OCR tiếng Việt, Tầng 4 hạ mức ngữ cảnh công khai, Chrome headless SPA, thông báo Email/Telegram.
 
 ## 4. Đặt lịch tự động 1 lần/tuần
 
@@ -89,6 +90,7 @@ python -m bmnn_scanner import-keywords templates/keywords_example.xlsx
 python -m bmnn_scanner scan --mode incremental --ocr
 python -m bmnn_scanner ocr-backlog
 python -m bmnn_scanner scan --mode deep --force-rescan --ocr
+python -m bmnn_scanner clear-history [--portal-id ID] [--files-only]
 python -m bmnn_scanner export
 python -m bmnn_scanner test-notify
 ```

@@ -44,6 +44,10 @@ def _build_parser() -> argparse.ArgumentParser:
     ep = sub.add_parser("export", help="Xuất lại báo cáo Excel + HTML từ một đợt quét")
     ep.add_argument("--run-id", type=int, default=None)
 
+    ch = sub.add_parser("clear-history", help="Xóa lịch sử tài liệu đã quét (seen_urls) để quét lại từ đầu")
+    ch.add_argument("--portal-id", type=int, default=None, help="Chỉ xóa lịch sử của một cổng cụ thể")
+    ch.add_argument("--files-only", action="store_true", help="Chỉ xóa lịch sử tệp đính kèm, giữ lịch sử trang HTML")
+
     sub.add_parser("test-notify", help="Gửi tin nhắn kiểm tra Email/Telegram")
     return parser
 
@@ -76,6 +80,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "import-keywords":
         stats = import_keywords_excel(db, Path(args.path))
         print(f"Import từ khóa/ngoại lệ hoàn tất: {stats}")
+        return 0
+
+    if args.command == "clear-history":
+        deleted = db.clear_seen_history(portal_id=args.portal_id, files_only=bool(args.files_only))
+        scope_txt = f"cổng #{args.portal_id}" if args.portal_id is not None else "toàn bộ cổng"
+        kind_txt = "tệp đính kèm" if args.files_only else "tài liệu & trang"
+        print(f"Đã xóa {deleted} bản ghi lịch sử {kind_txt} đã quét ({scope_txt}).")
         return 0
 
     if args.command == "export":
@@ -173,6 +184,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         run = db.get_scan_run(run_id) or {}
         print(
             f"Hoàn tất đợt #{run_id} ({run.get('status')}): "
+            f"quét={run.get('pages_scanned', 0)} trang/{run.get('files_scanned', 0)} file, "
+            f"bỏ qua={run.get('pages_skipped', 0)} trang/{run.get('files_skipped', 0)} file cũ, "
             f"mới={run.get('findings_new', 0)}, nghi đã gỡ={run.get('findings_removed_suspected', 0)}, "
             f"PDF scan={run.get('needs_ocr_count', 0)}, lỗi={run.get('errors_count', 0)}"
         )

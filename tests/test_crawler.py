@@ -20,6 +20,11 @@ def test_canonicalize_url_and_host_checks():
         "https://example.gov.vn/doc/1.pdf"
     )
     assert canonicalize_url("https://example.gov.vn:443/home/") == "https://example.gov.vn/home"
+    assert canonicalize_url(
+        "https://example.gov.vn/uploads/Công văn 12.pdf"
+    ) == canonicalize_url(
+        "https://example.gov.vn/uploads/C%C3%B4ng%20v%C4%83n%2012.pdf"
+    )
     assert canonicalize_url("javascript:void(0)") is None
     assert canonicalize_url("mailto:a@b.vn") is None
 

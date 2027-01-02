@@ -102,6 +102,8 @@ def _write_excel(
         ("Tổng số cổng", run.get("portals_total", 0)),
         ("Trang HTML đã quét", run.get("pages_scanned", 0)),
         ("File đính kèm đã quét", run.get("files_scanned", 0)),
+        ("Trang HTML bỏ qua (đã quét)", run.get("pages_skipped", 0)),
+        ("File đính kèm bỏ qua (đã quét)", run.get("files_skipped", 0)),
         ("Cảnh báo mới", run.get("findings_new", 0)),
         ("Tổng cảnh báo trong đợt/mở", len(findings)),
         ("  - Mức Cao", sev_counts["high"]),
@@ -289,6 +291,7 @@ def _write_html(
   <div><strong>Trạng thái:</strong> {esc(run.get("status", ""))}</div>
   <div><strong>Trang HTML:</strong> {esc(run.get("pages_scanned", 0))}</div>
   <div><strong>File đính kèm:</strong> {esc(run.get("files_scanned", 0))}</div>
+  <div><strong>Bỏ qua (cũ):</strong> {esc(run.get("pages_skipped", 0))} trang / {esc(run.get("files_skipped", 0))} file</div>
   <div><strong>Cảnh báo mới:</strong> {esc(run.get("findings_new", 0))}</div>
   <div><strong>Mục cần kiểm tra tay:</strong> {esc(len(unparsed))}</div>
 </div>
@@ -532,12 +535,14 @@ def export_matrix_excel(
 
     # Sheet 3: Lich_su_dot_quet
     ws_runs = wb.create_sheet("Lich_su_dot_quet")
-    _style_header(ws_runs, ["Đợt", "Bắt đầu", "Chế độ", "Trạng thái", "Tổng cổng", "Trang HTML", "File", "Cảnh báo mới", "PDF scan", "Lỗi"])
+    _style_header(ws_runs, ["Đợt", "Bắt đầu", "Chế độ", "Trạng thái", "Tổng cổng", "Trang HTML", "File", "Bỏ qua (cũ)", "Cảnh báo mới", "PDF scan", "Lỗi"])
     for r in db.list_scan_runs(limit=100):
         ws_runs.append(
             [
                 r["id"], r["started_at"], r["mode"], r["status"], r["portals_total"],
-                r["pages_scanned"], r["files_scanned"], r["findings_new"], r["needs_ocr_count"], r["errors_count"],
+                r["pages_scanned"], r["files_scanned"],
+                f"{r.get('pages_skipped', 0)} trang / {r.get('files_skipped', 0)} file",
+                r["findings_new"], r["needs_ocr_count"], r["errors_count"],
             ]
         )
 

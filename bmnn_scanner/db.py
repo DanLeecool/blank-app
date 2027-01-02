@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import sqlite3
-import contextlib
 import tempfile
 import threading
 import time
@@ -39,6 +40,8 @@ DEFAULT_SETTINGS: dict[str, str] = {
     "ocr_lang": "vie",
     "ocr_max_pages": "6",
     "downgrade_public_context": "true",
+    "skip_scanned_mode": "strict",
+    "enable_cross_portal_blob_cache": "true",
 }
 
 _FORBIDDEN_SETTING_KEYS = {
@@ -50,6 +53,8 @@ _FORBIDDEN_SETTING_KEYS = {
 
 VALID_FINDING_STATUSES = {"new", "investigating", "false_positive", "resolved"}
 VALID_UNPARSED_STATUSES = {"new", "checked", "ignored"}
+VALID_SKIP_SCANNED_MODES = {"strict", "etag_check", "off"}
+_MAX_BLOB_TEXT_CHARS = 500_000
 
 
 def utc_now_iso() -> str:
@@ -259,6 +264,8 @@ class Database:
                     portals_total INTEGER NOT NULL DEFAULT 0,
                     pages_scanned INTEGER NOT NULL DEFAULT 0,
                     files_scanned INTEGER NOT NULL DEFAULT 0,
+                    pages_skipped INTEGER NOT NULL DEFAULT 0,
+                    files_skipped INTEGER NOT NULL DEFAULT 0,
                     findings_new INTEGER NOT NULL DEFAULT 0,
                     findings_removed_suspected INTEGER NOT NULL DEFAULT 0,
                     needs_ocr_count INTEGER NOT NULL DEFAULT 0,
@@ -274,11 +281,26 @@ class Database:
                     etag TEXT NOT NULL DEFAULT '',
                     last_modified TEXT NOT NULL DEFAULT '',
                     content_hash TEXT NOT NULL DEFAULT '',
+                    raw_sha256 TEXT NOT NULL DEFAULT '',
+                    ocr_applied INTEGER NOT NULL DEFAULT 0,
+                    is_hub INTEGER NOT NULL DEFAULT 0,
+                    rules_fingerprint TEXT NOT NULL DEFAULT '',
                     first_seen_at TEXT NOT NULL,
                     last_checked_at TEXT NOT NULL,
                     last_status INTEGER NOT NULL DEFAULT 0,
                     error_message TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (portal_id, url)
+                );
+
+                CREATE TABLE IF NOT EXISTS scanned_blobs (
+                    raw_sha256 TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    ocr_applied INTEGER NOT NULL DEFAULT 0,
+                    extracted_text TEXT NOT NULL DEFAULT '',
+                    warning TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT '',
+                    first_seen_at TEXT NOT NULL,
+                    last_used_at TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS findings (
@@ -324,6 +346,8 @@ class Database:
                     status TEXT NOT NULL DEFAULT 'ok',
                     pages_scanned INTEGER NOT NULL DEFAULT 0,
                     files_scanned INTEGER NOT NULL DEFAULT 0,
+                    pages_skipped INTEGER NOT NULL DEFAULT 0,
+                    files_skipped INTEGER NOT NULL DEFAULT 0,
                     findings_new INTEGER NOT NULL DEFAULT 0,
                     errors_count INTEGER NOT NULL DEFAULT 0,
                     needs_ocr_count INTEGER NOT NULL DEFAULT 0,
@@ -336,9 +360,22 @@ class Database:
                 );
                 """
             )
-            cols = {row["name"] for row in conn.execute("PRAGMA table_info(portals)").fetchall()}
-            if "note" not in cols:
-                conn.execute("ALTER TABLE portals ADD COLUMN note TEXT NOT NULL DEFAULT ''")
+
+            def _ensure_col(table: str, col: str, ddl: str) -> None:
+                cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+            _ensure_col("portals", "note", "TEXT NOT NULL DEFAULT ''")
+            _ensure_col("seen_urls", "raw_sha256", "TEXT NOT NULL DEFAULT ''")
+            _ensure_col("seen_urls", "ocr_applied", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_col("seen_urls", "is_hub", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_col("seen_urls", "rules_fingerprint", "TEXT NOT NULL DEFAULT ''")
+            _ensure_col("scan_runs", "pages_skipped", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_col("scan_runs", "files_skipped", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_col("scan_run_portals", "pages_skipped", "INTEGER NOT NULL DEFAULT 0")
+            _ensure_col("scan_run_portals", "files_skipped", "INTEGER NOT NULL DEFAULT 0")
+
             for key, value in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
@@ -655,6 +692,8 @@ class Database:
                     status = ?,
                     pages_scanned = ?,
                     files_scanned = ?,
+                    pages_skipped = ?,
+                    files_skipped = ?,
                     findings_new = ?,
                     findings_removed_suspected = ?,
                     needs_ocr_count = ?,
@@ -668,6 +707,8 @@ class Database:
                     status,
                     int(stats.get("pages_scanned", 0)),
                     int(stats.get("files_scanned", 0)),
+                    int(stats.get("pages_skipped", 0)),
+                    int(stats.get("files_skipped", 0)),
                     int(stats.get("findings_new", 0)),
                     int(stats.get("findings_removed_suspected", 0)),
                     int(stats.get("needs_ocr_count", 0)),
@@ -712,13 +753,18 @@ class Database:
                 """
                 INSERT INTO seen_urls (
                     portal_id, url, url_type, etag, last_modified, content_hash,
+                    raw_sha256, ocr_applied, is_hub, rules_fingerprint,
                     first_seen_at, last_checked_at, last_status, error_message
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(portal_id, url) DO UPDATE SET
                     url_type = excluded.url_type,
                     etag = excluded.etag,
                     last_modified = excluded.last_modified,
                     content_hash = excluded.content_hash,
+                    raw_sha256 = excluded.raw_sha256,
+                    ocr_applied = excluded.ocr_applied,
+                    is_hub = excluded.is_hub,
+                    rules_fingerprint = excluded.rules_fingerprint,
                     last_checked_at = excluded.last_checked_at,
                     last_status = excluded.last_status,
                     error_message = excluded.error_message
@@ -730,12 +776,193 @@ class Database:
                     str(data.get("etag", "")),
                     str(data.get("last_modified", "")),
                     str(data.get("content_hash", "")),
+                    str(data.get("raw_sha256", "")),
+                    int(bool(data.get("ocr_applied", False))),
+                    int(bool(data.get("is_hub", False))),
+                    str(data.get("rules_fingerprint", "")),
                     now,
                     now,
                     int(data.get("last_status", 0)),
                     str(data.get("error_message", "")),
                 ),
             )
+
+    def touch_seen_url(
+        self,
+        portal_id: int,
+        url: str,
+        etag: str = "",
+        last_modified: str = "",
+    ) -> None:
+        """Update last_checked_at (and optional non-empty validators) without overwriting hashes."""
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE seen_urls
+                SET last_checked_at = ?,
+                    etag = CASE WHEN ? != '' THEN ? ELSE etag END,
+                    last_modified = CASE WHEN ? != '' THEN ? ELSE last_modified END
+                WHERE portal_id = ? AND url = ?
+                """,
+                (now, etag, etag, last_modified, last_modified, int(portal_id), str(url)),
+            )
+
+    def compute_rules_fingerprint(self) -> str:
+        """Return a deterministic 16-hex-char fingerprint of all enabled keywords and exclusions."""
+        with self._lock, self._conn() as conn:
+            kws = conn.execute(
+                """
+                SELECT id, rule_code, pattern, match_type, severity,
+                       accent_sensitive, case_sensitive, target_scope
+                FROM keywords
+                WHERE enabled = 1
+                ORDER BY rule_code ASC, id ASC
+                """
+            ).fetchall()
+            exs = conn.execute(
+                """
+                SELECT normalized_phrase, applies_to_keyword_id, is_regex
+                FROM exclusions
+                WHERE enabled = 1
+                ORDER BY normalized_phrase ASC, COALESCE(applies_to_keyword_id, -1) ASC
+                """
+            ).fetchall()
+        payload = json.dumps(
+            {
+                "k": [tuple(r) for r in kws],
+                "e": [tuple(r) for r in exs],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+    def get_latest_seen_rules_fingerprint(self) -> str:
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT rules_fingerprint FROM seen_urls
+                WHERE rules_fingerprint != ''
+                ORDER BY last_checked_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+            return str(row["rules_fingerprint"]) if row else ""
+
+    def get_scanned_blob(self, raw_sha256: str) -> dict[str, Any] | None:
+        if not raw_sha256:
+            return None
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM scanned_blobs WHERE raw_sha256 = ?",
+                (str(raw_sha256),),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute(
+                "UPDATE scanned_blobs SET last_used_at = ? WHERE raw_sha256 = ?",
+                (utc_now_iso(), str(raw_sha256)),
+            )
+            return dict(row)
+
+    def upsert_scanned_blob(self, data: dict[str, Any]) -> None:
+        raw_sha256 = str(data.get("raw_sha256") or "").strip()
+        if not raw_sha256:
+            return
+        text = str(data.get("extracted_text") or "")
+        if len(text) > _MAX_BLOB_TEXT_CHARS:
+            text = text[:_MAX_BLOB_TEXT_CHARS]
+        now = utc_now_iso()
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO scanned_blobs (
+                    raw_sha256, kind, ocr_applied, extracted_text, warning, detail,
+                    first_seen_at, last_used_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(raw_sha256) DO UPDATE SET
+                    kind = excluded.kind,
+                    ocr_applied = MAX(scanned_blobs.ocr_applied, excluded.ocr_applied),
+                    extracted_text = CASE
+                        WHEN excluded.extracted_text != '' THEN excluded.extracted_text
+                        ELSE scanned_blobs.extracted_text
+                    END,
+                    warning = excluded.warning,
+                    detail = excluded.detail,
+                    last_used_at = excluded.last_used_at
+                """,
+                (
+                    raw_sha256,
+                    str(data.get("kind", "unknown")),
+                    int(bool(data.get("ocr_applied", False))),
+                    text,
+                    str(data.get("warning", "")),
+                    str(data.get("detail", "")),
+                    now,
+                    now,
+                ),
+            )
+
+    def get_seen_url_stats(self, portal_id: int | None = None) -> dict[str, int]:
+        with self._lock, self._conn() as conn:
+            if portal_id is not None:
+                rows = conn.execute(
+                    """
+                    SELECT url_type, is_hub, COUNT(*) AS cnt
+                    FROM seen_urls
+                    WHERE portal_id = ?
+                    GROUP BY url_type, is_hub
+                    """,
+                    (int(portal_id),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT url_type, is_hub, COUNT(*) AS cnt
+                    FROM seen_urls
+                    GROUP BY url_type, is_hub
+                    """
+                ).fetchall()
+            blobs_cnt = int(conn.execute("SELECT COUNT(*) AS cnt FROM scanned_blobs").fetchone()["cnt"])
+
+        html_leaf = 0
+        html_hub = 0
+        files = 0
+        total = 0
+        for r in rows:
+            cnt = int(r["cnt"])
+            total += cnt
+            if r["url_type"] == "file":
+                files += cnt
+            elif int(r["is_hub"] or 0):
+                html_hub += cnt
+            else:
+                html_leaf += cnt
+        return {
+            "total": total,
+            "html_leaf": html_leaf,
+            "html_hub": html_hub,
+            "files": files,
+            "blobs": blobs_cnt,
+        }
+
+    def clear_seen_history(self, portal_id: int | None = None, files_only: bool = False) -> int:
+        """Clear seen_urls (and scanned_blobs on global clear) without deleting portals, rules, or findings."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if portal_id is not None:
+            clauses.append("portal_id = ?")
+            params.append(int(portal_id))
+        if files_only:
+            clauses.append("url_type = 'file'")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock, self._conn() as conn:
+            cur = conn.execute(f"DELETE FROM seen_urls {where}", params)
+            deleted = int(cur.rowcount)
+            if portal_id is None:
+                conn.execute("DELETE FROM scanned_blobs")
+            return deleted
 
     def record_finding(self, data: dict[str, Any]) -> bool:
         now = utc_now_iso()
@@ -912,6 +1139,20 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def list_open_finding_urls(self, portal_id: int) -> set[str]:
+        """Return URLs with open findings not yet marked removed for fast skip checks."""
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT url FROM findings
+                WHERE portal_id = ?
+                  AND status IN ('new', 'investigating')
+                  AND removed_detected_at IS NULL
+                """,
+                (int(portal_id),),
+            ).fetchall()
+            return {str(r["url"]) for r in rows}
+
     def update_finding_triage(self, finding_id: int, status: str, reviewer_note: str) -> None:
         if status not in VALID_FINDING_STATUSES:
             raise ValueError(f"Invalid finding status: {status}")
@@ -1019,12 +1260,24 @@ class Database:
             row = conn.execute(
                 """
                 SELECT 1 FROM unparsed_items
-                WHERE portal_id = ? AND url = ? AND reason = ? AND status = 'new'
+                WHERE portal_id = ? AND (url = ? OR url LIKE ?) AND reason = ? AND status = 'new'
                 LIMIT 1
                 """,
-                (int(portal_id), str(url), str(reason)),
+                (int(portal_id), str(url), f"{url}#%", str(reason)),
             ).fetchone()
             return row is not None
+
+    def list_open_unparsed_urls(self, portal_id: int, reason: str) -> set[str]:
+        """Return base URLs (stripping #sub_path) of open unparsed items for a portal & reason."""
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT url FROM unparsed_items
+                WHERE portal_id = ? AND reason = ? AND status = 'new'
+                """,
+                (int(portal_id), str(reason)),
+            ).fetchall()
+            return {str(r["url"]).split("#", 1)[0] for r in rows}
 
     def resolve_unparsed_item(
         self,
@@ -1054,12 +1307,14 @@ class Database:
                 """
                 INSERT INTO scan_run_portals (
                     scan_run_id, portal_id, status, pages_scanned, files_scanned,
-                    findings_new, errors_count, needs_ocr_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    pages_skipped, files_skipped, findings_new, errors_count, needs_ocr_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(scan_run_id, portal_id) DO UPDATE SET
                     status = excluded.status,
                     pages_scanned = excluded.pages_scanned,
                     files_scanned = excluded.files_scanned,
+                    pages_skipped = excluded.pages_skipped,
+                    files_skipped = excluded.files_skipped,
                     findings_new = excluded.findings_new,
                     errors_count = excluded.errors_count,
                     needs_ocr_count = excluded.needs_ocr_count
@@ -1070,6 +1325,8 @@ class Database:
                     str(data.get("status", "ok")),
                     int(data.get("pages_scanned", 0)),
                     int(data.get("files_scanned", 0)),
+                    int(data.get("pages_skipped", 0)),
+                    int(data.get("files_skipped", 0)),
                     int(data.get("findings_new", 0)),
                     int(data.get("errors_count", 0)),
                     int(data.get("needs_ocr_count", 0)),

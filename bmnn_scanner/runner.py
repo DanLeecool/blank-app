@@ -36,6 +36,15 @@ from bmnn_scanner.notifier import send_notifications
 from bmnn_scanner.reports import export_reports, purge_old_reports
 
 _MAX_ASSETS_PER_PORTAL = 40
+_MAX_DISCOVERED_ASSETS_PER_PORTAL = 400
+
+_HUB_PATH_RE = re.compile(
+    r"(?:^/$|^/(?:home|index|default)\.(?:html?|php|aspx?)$"
+    r"|/chuyen-muc-|/cate-vb-|/category/|/danh-muc/|/danh-sach"
+    r"|/(?:van-ban|tin-tuc|thong-bao|cong-bao|chi-dao-dieu-hanh|hoat-dong)/?(?:$|\?)"
+    r"|/so-do-trang\.html$|[?&](?:page|p|paged)=|openview|openform)",
+    re.IGNORECASE,
+)
 
 _HIGH_PRIORITY_TERMS = (
     "tuyet mat",
@@ -133,6 +142,17 @@ _ARTICLE_PATH_RE = re.compile(
 )
 
 
+def is_hub_page_url(url: str, base_url: str, configured_seeds: set[str] | None = None) -> bool:
+    """Return True for portal homepages, configured seed paths, and category/listing hub pages."""
+    if url == base_url or url.rstrip("/") == base_url.rstrip("/"):
+        return True
+    if configured_seeds and url in configured_seeds:
+        return True
+    parts = urlsplit(url)
+    path_q = f"{parts.path or '/'}" + (f"?{parts.query}" if parts.query else "")
+    return bool(_HUB_PATH_RE.search(path_q))
+
+
 def score_page_link(url: str, anchor_text: str = "") -> int:
     """Return crawl priority tier (0=BMNN/doc signal, 1=article/news, 2=normal, 3=boilerplate)."""
     parts = urlsplit(url)
@@ -158,12 +178,16 @@ class ProgressEvent:
     files_scanned: int
     findings_new: int
     message: str
+    pages_skipped: int = 0
+    files_skipped: int = 0
 
 
 @dataclass
 class _PortalStats:
     pages_scanned: int = 0
     files_scanned: int = 0
+    pages_skipped: int = 0
+    files_skipped: int = 0
     findings_new: int = 0
     findings_removed_suspected: int = 0
     needs_ocr_count: int = 0
@@ -173,6 +197,10 @@ class _PortalStats:
 
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def _sha256_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
 
 
 def _load_rules(db: Database) -> tuple[list[KeywordRule], list[ExclusionRule]]:
@@ -274,7 +302,9 @@ class ScanRunner:
                 by_portal.setdefault(int(u["portal_id"]), []).append(u)
 
             keywords, exclusions = _load_rules(self.db)
+            rules_fp = self.db.compute_rules_fingerprint()
             store_snippets = settings.get("store_snippets", "true").lower() == "true"
+            use_blob_cache = settings.get("enable_cross_portal_blob_cache", "true").lower() == "true"
             downgrade_ctx = settings.get("downgrade_public_context", "true").lower() == "true"
             timeout_sec = int(settings.get("request_timeout_sec", "20"))
             max_file_mb = int(settings.get("max_file_mb", "25"))
@@ -308,18 +338,45 @@ class ScanRunner:
                             local["ocr_failed"] += 1
                             local["errors"] += 1
                             continue
+                        raw_sha256 = _sha256_bytes(res.body)
                         kind = detect_kind(res.body, res.content_type, res.final_url, res.content_disposition)
-                        docs = extract_content(
-                            res.body,
-                            kind,
-                            max_zip_uncompressed_mb=max_zip_mb,
-                            max_zip_files=max_zip_files,
-                            ocr_provider=active_ocr,
-                        )
+                        docs: list[ExtractedDocument] | None = None
+                        if use_blob_cache and store_snippets and kind != "zip":
+                            blob = self.db.get_scanned_blob(raw_sha256)
+                            if blob and int(blob.get("ocr_applied", 0)) == 1 and not blob.get("warning") and blob.get("extracted_text"):
+                                docs = [
+                                    ExtractedDocument(
+                                        source_type=str(blob["kind"]),
+                                        text=str(blob["extracted_text"]),
+                                        title="",
+                                        sub_path="",
+                                        warning="",
+                                        detail=str(blob.get("detail") or ""),
+                                    )
+                                ]
+                        if docs is None:
+                            docs = extract_content(
+                                res.body,
+                                kind,
+                                max_zip_uncompressed_mb=max_zip_mb,
+                                max_zip_files=max_zip_files,
+                                ocr_provider=active_ocr,
+                            )
                         combined = "\n".join(d.text for d in docs if d.text)
                         still_needs_ocr = any(d.warning == "needs_ocr" for d in docs)
                         if combined and not still_needs_ocr:
                             local["ocr_succeeded"] += 1
+                            if use_blob_cache and store_snippets and kind != "zip" and len(docs) == 1 and not docs[0].warning:
+                                self.db.upsert_scanned_blob(
+                                    {
+                                        "raw_sha256": raw_sha256,
+                                        "kind": docs[0].source_type,
+                                        "ocr_applied": 1,
+                                        "extracted_text": docs[0].text,
+                                        "warning": "",
+                                        "detail": docs[0].detail,
+                                    }
+                                )
                             self.db.resolve_unparsed_item(
                                 pid,
                                 raw_url,
@@ -334,6 +391,10 @@ class ScanRunner:
                                     "etag": res.etag,
                                     "last_modified": res.last_modified,
                                     "content_hash": _sha256_text(combined),
+                                    "raw_sha256": raw_sha256,
+                                    "ocr_applied": 1,
+                                    "is_hub": 0,
+                                    "rules_fingerprint": rules_fp,
                                     "last_status": res.status_code,
                                     "error_message": "",
                                 }
@@ -463,6 +524,7 @@ class ScanRunner:
                 portals = [p for p in self.db.list_portals(enabled_only=False) if int(p["id"]) in wanted]
 
             keywords, exclusions = _load_rules(self.db)
+            rules_fp = self.db.compute_rules_fingerprint()
             run_id = self.db.create_scan_run(
                 mode=mode,
                 force_rescan=force_rescan,
@@ -489,6 +551,7 @@ class ScanRunner:
                                 exclusions,
                                 settings,
                                 active_ocr,
+                                rules_fp,
                             ): portal
                             for portal in portals
                         }
@@ -499,6 +562,8 @@ class ScanRunner:
                                 st = fut.result()
                                 total_stats.pages_scanned += st.pages_scanned
                                 total_stats.files_scanned += st.files_scanned
+                                total_stats.pages_skipped += st.pages_skipped
+                                total_stats.files_skipped += st.files_skipped
                                 total_stats.findings_new += st.findings_new
                                 total_stats.findings_removed_suspected += st.findings_removed_suspected
                                 total_stats.needs_ocr_count += st.needs_ocr_count
@@ -517,12 +582,19 @@ class ScanRunner:
                                         "status": p_status,
                                         "pages_scanned": st.pages_scanned,
                                         "files_scanned": st.files_scanned,
+                                        "pages_skipped": st.pages_skipped,
+                                        "files_skipped": st.files_skipped,
                                         "findings_new": st.findings_new,
                                         "errors_count": st.errors_count,
                                         "needs_ocr_count": st.needs_ocr_count,
                                     },
                                 )
-                                msg = f"Xong {portal['name']}: +{st.findings_new} cảnh báo mới"
+                                skip_note = (
+                                    f" (bỏ qua {st.pages_skipped} trang/{st.files_skipped} file cũ)"
+                                    if (st.pages_skipped or st.files_skipped)
+                                    else ""
+                                )
+                                msg = f"Xong {portal['name']}: +{st.findings_new} cảnh báo mới{skip_note}"
                             except Exception as exc:
                                 portal_failures += 1
                                 total_stats.errors_count += 1
@@ -543,6 +615,8 @@ class ScanRunner:
                                         files_scanned=total_stats.files_scanned,
                                         findings_new=total_stats.findings_new,
                                         message=msg,
+                                        pages_skipped=total_stats.pages_skipped,
+                                        files_skipped=total_stats.files_skipped,
                                     )
                                 )
 
@@ -558,6 +632,8 @@ class ScanRunner:
                 final_stats: dict[str, Any] = {
                     "pages_scanned": total_stats.pages_scanned,
                     "files_scanned": total_stats.files_scanned,
+                    "pages_skipped": total_stats.pages_skipped,
+                    "files_skipped": total_stats.files_skipped,
                     "findings_new": total_stats.findings_new,
                     "findings_removed_suspected": total_stats.findings_removed_suspected,
                     "needs_ocr_count": total_stats.needs_ocr_count,
@@ -596,6 +672,8 @@ class ScanRunner:
                                     files_scanned=total_stats.files_scanned,
                                     findings_new=total_stats.findings_new,
                                     message=f"Cảnh báo thông báo: {nerr}",
+                                    pages_skipped=total_stats.pages_skipped,
+                                    files_skipped=total_stats.files_skipped,
                                 )
                             )
             except Exception:
@@ -605,6 +683,8 @@ class ScanRunner:
                     {
                         "pages_scanned": total_stats.pages_scanned,
                         "files_scanned": total_stats.files_scanned,
+                        "pages_skipped": total_stats.pages_skipped,
+                        "files_skipped": total_stats.files_skipped,
                         "findings_new": total_stats.findings_new,
                         "findings_removed_suspected": total_stats.findings_removed_suspected,
                         "needs_ocr_count": total_stats.needs_ocr_count,
@@ -627,6 +707,7 @@ class ScanRunner:
         exclusions: list[ExclusionRule],
         settings: dict[str, str],
         active_ocr: OcrProvider | None = None,
+        rules_fingerprint: str = "",
     ) -> _PortalStats:
         stats = _PortalStats()
         portal_id = int(portal["id"])
@@ -638,8 +719,20 @@ class ScanRunner:
         store_snippets = settings.get("store_snippets", "true").lower() == "true"
         downgrade_ctx = settings.get("downgrade_public_context", "true").lower() == "true"
         enable_js_fallback = settings.get("enable_js_render_fallback", "false").lower() == "true"
+        raw_skip_mode = str(settings.get("skip_scanned_mode", "strict")).strip().lower()
+        skip_mode = raw_skip_mode if raw_skip_mode in {"strict", "etag_check", "off"} else "strict"
+        use_blob_cache = settings.get("enable_cross_portal_blob_cache", "true").lower() == "true"
         verify_tls = bool(portal.get("verify_tls", True))
         allowed_assets = list(portal.get("allowed_asset_domains") or [])
+        configured_seeds = {
+            c
+            for sp in (portal.get("seed_paths") or [])
+            if (c := canonicalize_url(str(sp), base_url))
+        }
+        rules_fp = rules_fingerprint or self.db.compute_rules_fingerprint()
+        open_finding_urls = self.db.list_open_finding_urls(portal_id)
+        open_needs_ocr_urls = self.db.list_open_unparsed_urls(portal_id, "needs_ocr")
+        open_js_warning_urls = self.db.list_open_unparsed_urls(portal_id, "js_warning")
 
         max_pages = (
             int(portal.get("incremental_max_pages", 40))
@@ -679,7 +772,7 @@ class ScanRunner:
                 canon = canonicalize_url(raw_url, parent)
                 if not canon or not is_allowed_asset(canon, base_url, allowed_assets):
                     return
-                if canon not in seen_asset_set and len(queued_assets) < _MAX_ASSETS_PER_PORTAL:
+                if canon not in seen_asset_set and len(queued_assets) < _MAX_DISCOVERED_ASSETS_PER_PORTAL:
                     seen_asset_set.add(canon)
                     queued_assets.append((canon, parent))
 
@@ -692,10 +785,37 @@ class ScanRunner:
 
             while queue and stats.pages_scanned < max_pages and fetch_attempts < max_fetch_attempts:
                 _prio, depth, _seq, page_url = heapq.heappop(queue)
-                fetch_attempts += 1
                 seen = self.db.get_seen_url(portal_id, page_url)
-                etag = "" if force_rescan else (seen["etag"] if seen else "")
-                last_mod = "" if force_rescan else (seen["last_modified"] if seen else "")
+                is_hub = is_hub_page_url(page_url, base_url, configured_seeds)
+                js_retry = enable_js_fallback and (page_url in open_js_warning_urls)
+                needs_ocr_retry = active_ocr is not None and (page_url in open_needs_ocr_urls)
+                has_open_finding = page_url in open_finding_urls
+                already_scanned_ok = (
+                    seen is not None
+                    and int(seen.get("last_status", 0)) == 200
+                    and bool(seen.get("content_hash"))
+                    and not seen.get("error_message")
+                )
+                if (
+                    not force_rescan
+                    and skip_mode == "strict"
+                    and not is_hub
+                    and already_scanned_ok
+                    and not has_open_finding
+                    and not js_retry
+                    and not needs_ocr_retry
+                ):
+                    if seen and seen.get("url_type") == "file":
+                        stats.files_skipped += 1
+                    else:
+                        stats.pages_skipped += 1
+                    checked_urls.add(page_url)
+                    continue
+
+                fetch_attempts += 1
+                eff_force_page = force_rescan or js_retry or needs_ocr_retry or skip_mode == "off"
+                etag = "" if eff_force_page else (seen["etag"] if seen else "")
+                last_mod = "" if eff_force_page else (seen["last_modified"] if seen else "")
 
                 res = client.fetch(page_url, etag=etag, last_modified=last_mod, allow_asset_domains=False)
                 if not root_checked and page_url == base_url:
@@ -718,6 +838,8 @@ class ScanRunner:
                     continue
 
                 if res.not_modified:
+                    stats.pages_skipped += 1
+                    self.db.touch_seen_url(portal_id, page_url, etag=res.etag, last_modified=res.last_modified)
                     checked_urls.add(page_url)
                     continue
 
@@ -750,12 +872,16 @@ class ScanRunner:
                 checked_urls.add(page_url)
                 kind = detect_kind(res.body, res.content_type, res.final_url, res.content_disposition)
                 if kind != "html":
-                    stats.files_scanned += 1
-                    self._process_binary_payload(
-                        run_id, portal_id, page_url, "", res, kind, seen, force_rescan,
+                    needs_ocr_retry = active_ocr is not None and (page_url in open_needs_ocr_urls)
+                    eff_force_bin = force_rescan or needs_ocr_retry or skip_mode == "off"
+                    processed = self._process_binary_payload(
+                        run_id, portal_id, page_url, "", res, kind, seen, eff_force_bin,
                         keywords, exclusions, store_snippets, max_zip_mb, max_zip_files, stats,
                         active_ocr=active_ocr, downgrade_public_context=downgrade_ctx,
+                        use_blob_cache=use_blob_cache, rules_fingerprint=rules_fp,
                     )
+                    if processed:
+                        stats.files_scanned += 1
                     continue
 
                 stats.pages_scanned += 1
@@ -778,10 +904,18 @@ class ScanRunner:
                             "detail": parsed.doc.detail,
                         }
                     )
+                elif js_retry:
+                    self.db.resolve_unparsed_item(
+                        portal_id,
+                        page_url,
+                        "js_warning",
+                        "Đã đọc được nội dung bằng Chrome headless",
+                    )
 
+                raw_sha256 = _sha256_bytes(res.body)
                 content_hash = _sha256_text(parsed.doc.text)
                 unchanged = (
-                    not force_rescan
+                    not eff_force_page
                     and seen is not None
                     and seen["content_hash"] == content_hash
                 )
@@ -793,6 +927,10 @@ class ScanRunner:
                         "etag": res.etag,
                         "last_modified": res.last_modified,
                         "content_hash": content_hash,
+                        "raw_sha256": raw_sha256,
+                        "ocr_applied": 0,
+                        "is_hub": is_hub,
+                        "rules_fingerprint": rules_fp,
                         "last_status": res.status_code,
                         "error_message": "",
                     }
@@ -810,10 +948,6 @@ class ScanRunner:
 
                 if mode == "incremental" and not feeds_loaded and page_url == base_url:
                     feeds_loaded = True
-                    configured_seeds = {
-                        canonicalize_url(sp, base_url)
-                        for sp in (portal.get("seed_paths") or [])
-                    }
                     for u in discover_feed_urls(client, base_url, list(portal.get("seed_paths") or [])):
                         _enqueue_page(u, 1, priority_override=0 if u in configured_seeds else None)
                 if depth < max_depth:
@@ -822,20 +956,66 @@ class ScanRunner:
                 for asset in parsed.asset_links:
                     _enqueue_asset(asset, page_url)
 
-            # Process discovered attachments
-            for asset_url, parent_url in queued_assets:
-                seen = self.db.get_seen_url(portal_id, asset_url)
-                needs_ocr_retry = active_ocr is not None and self.db.has_open_unparsed(portal_id, asset_url, "needs_ocr")
-                eff_force = force_rescan or needs_ocr_retry
+            # Ensure pending needs_ocr assets are retried automatically when OCR is enabled,
+            # even if their parent leaf HTML page was skipped in strict mode.
+            if active_ocr is not None and open_needs_ocr_urls:
+                for u in self.db.list_unparsed_items(status="new", portal_id=portal_id, reason="needs_ocr"):
+                    base_u = str(u["url"]).split("#", 1)[0]
+                    if base_u in checked_urls:
+                        continue
+                    parent_u = str(u.get("parent_page_url") or base_url)
+                    _enqueue_asset(base_u, parent_u)
+
+            # Prioritize unseen / errored / needs_ocr assets so old scanned files never crowd out new ones.
+            asset_seen_map: dict[str, dict[str, Any] | None] = {
+                a_url: self.db.get_seen_url(portal_id, a_url)
+                for a_url, _ in queued_assets
+            }
+
+            def _asset_priority(item: tuple[str, str]) -> int:
+                a_url = item[0]
+                if active_ocr is not None and a_url in open_needs_ocr_urls:
+                    return 0
+                s_row = asset_seen_map.get(a_url)
                 if (
-                    mode == "incremental"
-                    and not eff_force
-                    and seen is not None
-                    and seen["content_hash"]
-                    and not seen["etag"]
-                    and not seen["last_modified"]
+                    s_row is None
+                    or int(s_row.get("last_status", 0)) != 200
+                    or not s_row.get("content_hash")
+                    or s_row.get("error_message")
                 ):
+                    return 0
+                if a_url in open_finding_urls:
+                    return 1
+                return 2
+
+            queued_assets.sort(key=_asset_priority)
+
+            # Process discovered attachments
+            assets_fetched = 0
+            for asset_url, parent_url in queued_assets:
+                seen = asset_seen_map.get(asset_url)
+                needs_ocr_retry = active_ocr is not None and (asset_url in open_needs_ocr_urls)
+                has_open_finding = asset_url in open_finding_urls
+                eff_force = force_rescan or needs_ocr_retry or skip_mode == "off"
+                already_scanned_ok = (
+                    seen is not None
+                    and int(seen.get("last_status", 0)) == 200
+                    and bool(seen.get("content_hash"))
+                    and not seen.get("error_message")
+                )
+                if not eff_force and already_scanned_ok and not has_open_finding:
+                    if skip_mode == "strict":
+                        stats.files_skipped += 1
+                        checked_urls.add(asset_url)
+                        continue
+                    if skip_mode == "etag_check" and not seen["etag"] and not seen["last_modified"]:
+                        stats.files_skipped += 1
+                        checked_urls.add(asset_url)
+                        continue
+
+                if assets_fetched >= _MAX_ASSETS_PER_PORTAL:
                     continue
+                assets_fetched += 1
 
                 etag = "" if eff_force else (seen["etag"] if seen else "")
                 last_mod = "" if eff_force else (seen["last_modified"] if seen else "")
@@ -854,6 +1034,8 @@ class ScanRunner:
                     )
                     continue
                 if res.not_modified:
+                    stats.files_skipped += 1
+                    self.db.touch_seen_url(portal_id, asset_url, etag=res.etag, last_modified=res.last_modified)
                     checked_urls.add(asset_url)
                     continue
                 if res.status_code >= 400:
@@ -883,13 +1065,15 @@ class ScanRunner:
                     continue
 
                 checked_urls.add(asset_url)
-                stats.files_scanned += 1
                 kind = detect_kind(res.body, res.content_type, res.final_url, res.content_disposition)
-                self._process_binary_payload(
+                processed = self._process_binary_payload(
                     run_id, portal_id, asset_url, parent_url, res, kind, seen, eff_force,
                     keywords, exclusions, store_snippets, max_zip_mb, max_zip_files, stats,
                     active_ocr=active_ocr, downgrade_public_context=downgrade_ctx,
+                    use_blob_cache=use_blob_cache, rules_fingerprint=rules_fp,
                 )
+                if processed:
+                    stats.files_scanned += 1
 
             # Re-verify open findings (even if they rotated off the homepage)
             if mode == "incremental":
@@ -920,15 +1104,76 @@ class ScanRunner:
         stats: _PortalStats,
         active_ocr: OcrProvider | None = None,
         downgrade_public_context: bool = True,
-    ) -> None:
+        use_blob_cache: bool = True,
+        rules_fingerprint: str = "",
+    ) -> bool:
         ocr_to_use = active_ocr if active_ocr is not None else self.ocr_provider
-        docs = extract_content(
-            res.body,
-            kind,
-            max_zip_uncompressed_mb=max_zip_mb,
-            max_zip_files=max_zip_files,
-            ocr_provider=ocr_to_use,
-        )
+        raw_sha256 = _sha256_bytes(res.body)
+
+        # Layer 2: Same-portal raw bytes short-circuit BEFORE extraction/OCR.
+        if (
+            not force_rescan
+            and seen is not None
+            and bool(seen.get("raw_sha256"))
+            and seen.get("raw_sha256") == raw_sha256
+            and bool(seen.get("content_hash"))
+            and (ocr_to_use is None or int(seen.get("ocr_applied", 0)) == 1)
+        ):
+            stats.files_skipped += 1
+            self.db.touch_seen_url(portal_id, url, etag=res.etag, last_modified=res.last_modified)
+            return False
+
+        # Layer 3: Cross-portal extracted/OCR text cache by raw_sha256 (only when store_snippets=true).
+        docs: list[ExtractedDocument] | None = None
+        if use_blob_cache and store_snippets and kind != "zip":
+            blob = self.db.get_scanned_blob(raw_sha256)
+            if (
+                blob is not None
+                and not blob.get("warning")
+                and bool(blob.get("extracted_text"))
+                and (int(blob.get("ocr_applied", 0)) == 1 or ocr_to_use is None)
+            ):
+                docs = [
+                    ExtractedDocument(
+                        source_type=str(blob["kind"]),
+                        text=str(blob["extracted_text"]),
+                        title="",
+                        sub_path="",
+                        warning="",
+                        detail=str(blob.get("detail") or ""),
+                    )
+                ]
+
+        if docs is None:
+            docs = extract_content(
+                res.body,
+                kind,
+                max_zip_uncompressed_mb=max_zip_mb,
+                max_zip_files=max_zip_files,
+                ocr_provider=ocr_to_use,
+            )
+
+        still_needs_ocr = any(d.warning == "needs_ocr" for d in docs)
+        ocr_applied = 0 if still_needs_ocr else 1
+        if (
+            use_blob_cache
+            and store_snippets
+            and kind != "zip"
+            and len(docs) == 1
+            and not docs[0].warning
+            and docs[0].text
+        ):
+            self.db.upsert_scanned_blob(
+                {
+                    "raw_sha256": raw_sha256,
+                    "kind": docs[0].source_type,
+                    "ocr_applied": ocr_applied,
+                    "extracted_text": docs[0].text,
+                    "warning": "",
+                    "detail": docs[0].detail,
+                }
+            )
+
         combined_text = "\n".join(d.text for d in docs if d.text)
         content_hash = _sha256_text(combined_text) if combined_text else _sha256_text(f"empty:{kind}:{len(res.body)}")
         unchanged = (
@@ -944,6 +1189,10 @@ class ScanRunner:
                 "etag": res.etag,
                 "last_modified": res.last_modified,
                 "content_hash": content_hash,
+                "raw_sha256": raw_sha256,
+                "ocr_applied": ocr_applied,
+                "is_hub": 0,
+                "rules_fingerprint": rules_fingerprint,
                 "last_status": res.status_code,
                 "error_message": "",
             }
@@ -982,6 +1231,7 @@ class ScanRunner:
                 portal_id, url, docs, keywords, exclusions, stats,
                 downgrade_public_context=downgrade_public_context,
             )
+        return True
 
     def _verify_open_findings_for_docs(
         self,
@@ -1084,8 +1334,14 @@ class ScanRunner:
         for url, rows in by_url.items():
             if url in checked_urls:
                 continue
-            res = client.fetch(url, allow_asset_domains=True)
+            seen = self.db.get_seen_url(portal_id, url)
+            etag = seen["etag"] if seen else ""
+            last_mod = seen["last_modified"] if seen else ""
+            res = client.fetch(url, etag=etag, last_modified=last_mod, allow_asset_domains=True)
             if res.error_reason is not None:
+                continue
+            if res.not_modified:
+                self.db.touch_seen_url(portal_id, url, etag=res.etag, last_modified=res.last_modified)
                 continue
             if res.status_code in {404, 410}:
                 ts = utc_now_iso()
@@ -1094,6 +1350,10 @@ class ScanRunner:
                     stats.findings_removed_suspected += 1
                 continue
             if res.status_code == 200:
+                raw_sha256 = _sha256_bytes(res.body)
+                if seen is not None and bool(seen.get("raw_sha256")) and seen.get("raw_sha256") == raw_sha256:
+                    self.db.touch_seen_url(portal_id, url, etag=res.etag, last_modified=res.last_modified)
+                    continue
                 kind = detect_kind(res.body, res.content_type, res.final_url, res.content_disposition)
                 if kind == "html":
                     docs = [parse_html(res.body, res.final_url, res.content_type).doc]

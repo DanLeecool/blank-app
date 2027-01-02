@@ -1036,6 +1036,20 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
     portals = db.list_portals(enabled_only=False)
     portal_map = {f"#{p['id']} {p['name']}": int(p["id"]) for p in portals}
     runs = db.list_scan_runs(limit=30)
+    seen_stats = db.get_seen_url_stats()
+
+    st.caption(
+        f"🧠 Bộ nhớ tài liệu đã quét: **{seen_stats['total']}** URL "
+        f"(**{seen_stats['html_leaf']}** bài viết chi tiết, **{seen_stats['html_hub']}** trang chuyên mục, "
+        f"**{seen_stats['files']}** tệp đính kèm) · **{seen_stats['blobs']}** bộ đệm OCR dùng chung"
+    )
+    cur_fp = db.compute_rules_fingerprint()
+    last_fp = db.get_latest_seen_rules_fingerprint()
+    if last_fp and cur_fp and last_fp != cur_fp:
+        st.info(
+            "ℹ️ Bộ từ khóa/ngoại lệ vừa thay đổi so với lần quét gần nhất — "
+            "tick **Quét lại cưỡng bức (--force-rescan)** hoặc xóa lịch sử đã quét bên dưới nếu muốn rà lại cả tài liệu cũ."
+        )
 
     mode = st.radio(
         "Chế độ quét",
@@ -1087,6 +1101,7 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
                         "Tổng cổng": r["portals_total"],
                         "Trang HTML": r["pages_scanned"],
                         "File": r["files_scanned"],
+                        "Bỏ qua (cũ)": f"{r.get('pages_skipped', 0)} trang / {r.get('files_skipped', 0)} file",
                         "Cảnh báo mới": r["findings_new"],
                         "Nghi đã gỡ": r["findings_removed_suspected"],
                         "PDF scan": r["needs_ocr_count"],
@@ -1143,6 +1158,16 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
             except ScanAlreadyRunningError as exc:
                 st.warning(f"Đang có phiên quét khác chạy: {exc}")
 
+    _skip_mode_options = ["strict", "etag_check", "off"]
+    _skip_mode_labels = {
+        "strict": "Bỏ qua hoàn toàn tài liệu & bài viết cũ đã quét (khuyến nghị — nhanh nhất)",
+        "etag_check": "Kiểm tra thay đổi qua ETag/Last-Modified trước khi bỏ qua",
+        "off": "Tắt (quét lại toàn bộ mỗi đợt)",
+    }
+    cur_skip_mode = s.get("skip_scanned_mode", "strict")
+    if cur_skip_mode not in _skip_mode_options:
+        cur_skip_mode = "strict"
+
     with st.form("settings_form"):
         c1, c2, c3 = st.columns(3)
         timeout = c1.number_input("Timeout (giây)", min_value=5, max_value=120, value=int(s["request_timeout_sec"]))
@@ -1152,6 +1177,18 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
         zip_mb = c4.number_input("ZIP giải nén tối đa (MB)", min_value=1, max_value=500, value=int(s["max_zip_uncompressed_mb"]))
         zip_files = c5.number_input("Số file tối đa trong ZIP", min_value=1, max_value=500, value=int(s["max_zip_files"]))
         retention = c6.number_input("Tự xóa báo cáo sau (ngày, 0=tắt)", min_value=0, max_value=3650, value=int(s["report_retention_days"]))
+
+        sk1, sk2 = st.columns([2, 1.5])
+        skip_mode_val = sk1.selectbox(
+            "Chế độ bỏ qua tài liệu đã quét",
+            _skip_mode_options,
+            index=_skip_mode_options.index(cur_skip_mode),
+            format_func=lambda x: _skip_mode_labels.get(x, x),
+        )
+        blob_cache_val = sk2.checkbox(
+            "Dùng chung bộ đệm OCR giữa các cổng khi gặp tệp trùng nội dung (raw_sha256)",
+            value=s.get("enable_cross_portal_blob_cache", "true").lower() == "true",
+        )
 
         o1, o2, o3 = st.columns([2, 1.5, 1])
         ocr_fallback = o1.checkbox(
@@ -1198,6 +1235,8 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
                     "max_zip_uncompressed_mb": str(int(zip_mb)),
                     "max_zip_files": str(int(zip_files)),
                     "report_retention_days": str(int(retention)),
+                    "skip_scanned_mode": skip_mode_val,
+                    "enable_cross_portal_blob_cache": "true" if blob_cache_val else "false",
                     "enable_ocr_fallback": "true" if ocr_fallback else "false",
                     "ocr_max_pages": str(int(ocr_max_pages)),
                     "downgrade_public_context": "true" if downgrade_ctx else "false",
@@ -1230,6 +1269,21 @@ def _render_run_and_settings(db: Database, paths, secrets) -> None:
         removed = db.deduplicate_open_findings()
         st.success(f"Đã gộp {removed} bản ghi cảnh báo mở trùng lặp.")
         if removed:
+            st.rerun()
+
+    with st.expander("🧹 Quản lý lịch sử tài liệu đã quét"):
+        st.caption(
+            "Xóa lịch sử `seen_urls` giúp buộc phần mềm quét lại từ đầu ở đợt tiếp theo. "
+            "Thao tác này **không xóa** danh sách cổng, bộ từ khóa hay các cảnh báo đã ghi nhận."
+        )
+        scope_options = ["Tất cả các cổng"] + list(portal_map.keys())
+        chosen_scope = st.selectbox("Phạm vi xóa lịch sử", scope_options, key="clear_hist_scope")
+        files_only_chk = st.checkbox("Chỉ xóa lịch sử tệp đính kèm (giữ lịch sử trang HTML)", value=False, key="clear_hist_files_only")
+        confirm_clear = st.checkbox("Tôi xác nhận muốn xóa lịch sử tài liệu đã quét theo phạm vi trên", value=False, key="clear_hist_confirm")
+        if st.button("🧹 Xóa lịch sử đã quét", key="clear_hist_btn", disabled=not confirm_clear):
+            target_pid = None if chosen_scope == "Tất cả các cổng" else portal_map[chosen_scope]
+            deleted = db.clear_seen_history(portal_id=target_pid, files_only=files_only_chk)
+            st.success(f"Đã xóa {deleted} bản ghi lịch sử đã quét ({chosen_scope}).")
             st.rerun()
 
 
