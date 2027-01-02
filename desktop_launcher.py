@@ -277,6 +277,62 @@ def _run_smoke_test(out_path: Path | None = None) -> int:
     }
     proc: subprocess.Popen | None = None
     try:
+        # 1. Verify every app.py / bmnn_scanner module can be imported in the frozen runtime
+        import importlib
+
+        required_modules = [
+            "pandas",
+            "openpyxl",
+            "xlrd",
+            "pypdf",
+            "docx",
+            "lxml.etree",
+            "bs4",
+            "httpx",
+            "dotenv",
+            "bmnn_scanner.backup",
+            "bmnn_scanner.config",
+            "bmnn_scanner.crawler",
+            "bmnn_scanner.db",
+            "bmnn_scanner.extractors",
+            "bmnn_scanner.io_excel",
+            "bmnn_scanner.matcher",
+            "bmnn_scanner.notifier",
+            "bmnn_scanner.reports",
+            "bmnn_scanner.rule_pack",
+            "bmnn_scanner.runner",
+        ]
+        missing_modules: list[str] = []
+        for mod_name in required_modules:
+            try:
+                importlib.import_module(mod_name)
+            except Exception as exc:
+                missing_modules.append(f"{mod_name}: {type(exc).__name__}: {exc}")
+
+        # 2. Verify app.py actually renders inside Streamlit ScriptRunner without exceptions
+        app_script = get_bundle_dir() / "app.py"
+        if not app_script.is_file():
+            app_script = get_executable_dir() / "app.py"
+        app_render_ok = False
+        app_render_errors: list[str] = []
+        if app_script.is_file() and not missing_modules:
+            try:
+                from streamlit.testing.v1 import AppTest
+
+                at = AppTest.from_file(str(app_script), default_timeout=25)
+                at.run()
+                if at.exception:
+                    app_render_errors = [str(e.value) for e in at.exception]
+                else:
+                    app_render_ok = len(at.tabs) == 6
+                    if not app_render_ok:
+                        app_render_errors = [f"Expected 6 tabs, got {len(at.tabs)}"]
+            except Exception as exc:
+                app_render_errors = [f"{type(exc).__name__}: {exc}"]
+        elif not app_script.is_file():
+            app_render_errors = [f"app.py not found at {app_script}"]
+
+        # 3. Verify bundled Vietnamese OCR reads red-stamp image accurately
         tess, pdftoppm = find_ocr_binaries()
         langs = sorted(list_tesseract_langs(tess)) if tess else []
         ocr_vie_ok = is_ocr_available(require_vie=True)
@@ -286,6 +342,7 @@ def _run_smoke_test(out_path: Path | None = None) -> int:
             ocr_text = provider.extract(_generate_red_stamp_png(), mime_type="image/png")
         folded = fold_vietnamese(ocr_text)[0].upper()
 
+        # 4. Verify live HTTP server boots and answers /_stcore/health = 200
         port, _ = choose_port(preferred=8599, end=8620)
         proc = subprocess.Popen(
             _serve_cmd(port),
@@ -297,6 +354,9 @@ def _run_smoke_test(out_path: Path | None = None) -> int:
 
         result.update(
             {
+                "missing_modules": missing_modules,
+                "app_render_ok": app_render_ok,
+                "app_render_errors": app_render_errors,
                 "tesseract_bin": tess,
                 "pdftoppm_bin": pdftoppm,
                 "tesseract_langs": langs,
@@ -307,7 +367,13 @@ def _run_smoke_test(out_path: Path | None = None) -> int:
                 "server_health_ok": health_ok,
             }
         )
-        result["ok"] = bool(health_ok and ocr_vie_ok and result["ocr_matched_mat"])
+        result["ok"] = bool(
+            not missing_modules
+            and app_render_ok
+            and health_ok
+            and ocr_vie_ok
+            and result["ocr_matched_mat"]
+        )
     except Exception as exc:
         result["error"] = f"{type(exc).__name__}: {exc}"
     finally:
