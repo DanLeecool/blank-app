@@ -24,8 +24,8 @@ Công cụ chạy **nội bộ trên máy tính cá nhân** (Windows / Linux, 1 
 
 ### Cách nhanh (1 chạm — khuyên dùng)
 - **Windows:** Tải mã nguồn về máy (nhấn **Code → Download ZIP** trên GitHub rồi giải nén, hoặc `git clone`), sau đó:
-  1. Nhấp đúp **`scripts\install_windows.bat`** (tự tạo `.venv`, cài thư viện, khởi tạo DB và nạp sẵn bộ 24 quy tắc 33 danh mục BMNN).
-  2. Mỗi lần sử dụng, nhấp đúp **`scripts\start_windows.bat`** để mở giao diện tại `http://127.0.0.1:8501`.
+  1. Nhấp đúp **`scripts\install_windows.bat`** (tự tạo `.venv`, cài thư viện, khởi tạo DB và nạp sẵn bộ 24 quy tắc 33 danh mục BMNN, kiểm tra Tesseract OCR / Poppler / LibreOffice).
+  2. Mỗi lần sử dụng, nhấp đúp **`scripts\start_windows.bat`** — phần mềm tự kiểm tra/sửa `.venv` nếu bạn vừa chuyển thư mục (luôn giữ nguyên dữ liệu trong `data\`), phát hiện cổng `8501` đã mở và **tự động mở trình duyệt** tại `http://127.0.0.1:8501`.
 - **macOS / Linux:**
   ```bash
   chmod +x scripts/install_macos_linux.sh scripts/start_macos_linux.sh
@@ -49,8 +49,8 @@ python -m bmnn_scanner seed-bmnn-rules
 - **Hỗ trợ OCR tiếng Việt cho PDF scan (khuyến nghị):**
   - Linux (Ubuntu/Debian): `sudo apt-get install -y tesseract-ocr tesseract-ocr-vie poppler-utils`
   - macOS (Homebrew): `brew install tesseract tesseract-lang poppler`
-  - Windows: cài **Tesseract OCR** (`winget install --id UB-Mannheim.TesseractOCR -e`, chọn gói ngôn ngữ `Vietnamese / vie`) và **Poppler** (`winget install --id oschwartz10612.Poppler -e`). Sau đó bật *"Bật OCR tiếng Việt (Tesseract)"* trong tab Cài đặt hoặc truyền cờ `--ocr`.
-- **Hỗ trợ đọc file `.doc` cũ (tùy chọn):** Cài **LibreOffice** (`soffice`) trên Windows hoặc Linux (trên Linux có thể dùng `sudo apt-get install libreoffice` hoặc `antiword`). Nếu chưa cài, file `.doc` vẫn được ghi vào tab *Cần kiểm tra thủ công* để rà soát tay.
+  - Windows: cài **Tesseract OCR** (`winget install --id UB-Mannheim.TesseractOCR -e`, chọn gói ngôn ngữ `Vietnamese / vie`) và **Poppler** (`winget install --id oschwartz10612.Poppler -e`). Ứng dụng tự dò cả đường dẫn cài đặt của WinGet / Program Files / Chocolatey. Sau đó bật *"Bật OCR tiếng Việt (Tesseract)"* trong tab Cài đặt hoặc truyền cờ `--ocr`.
+- **Hỗ trợ đọc file `.doc` cũ (tùy chọn):** Cài **LibreOffice** (`soffice`) trên Windows (`winget install --id TheDocumentFoundation.LibreOffice -e`) hoặc Linux (có thể dùng `sudo apt-get install libreoffice` hoặc `antiword`). Nếu chưa cài, file `.doc` vẫn được ghi vào tab *Kiểm tra thủ công* để rà soát tay.
 - **Vị trí mạng:** Nên chạy trên máy/VPS tại Việt Nam để tránh các cổng `.gov.vn` chặn hoặc bóp băng thông IP nước ngoài.
 
 ## 2. Cấu hình bí mật thông báo (tùy chọn)
@@ -70,13 +70,13 @@ Mật khẩu/token **chỉ đọc từ `.env` hoặc biến môi trường**, kh
 streamlit run app.py --server.address 127.0.0.1
 ```
 
-Trên giao diện dạng bảng tính có các sheet chính:
-1. **Ma trận 104+ Cổng × Đợt quét:** Tổng quan trạng thái từng cổng qua từng đợt rà soát, lọc theo nhóm cổng (Sở/Ban/ngành, Xã/Phường, Đảng/MTTQ/Đoàn thể...), xuất Excel ma trận.
-2. **Cảnh báo & Xử lý:** Lọc theo mức độ/trạng thái/cổng, mở link trực tiếp, cập nhật trạng thái (`Mới` → `Đang xác minh` → `Báo nhầm` / `Đã gỡ`), tải báo cáo Excel/HTML.
-3. **Cần kiểm tra thủ công:** Duyệt PDF scan chưa OCR và file lỗi đã khử trùng.
-4. **Danh sách cổng:** Thêm/sửa/bật/tắt, cấu hình `verify_tls`/`seed_paths`/`allowed_asset_domains`, Import/Export Excel (`upsert` theo `base_url`).
-5. **Bộ từ khóa & Ngoại lệ:** Nút 1-chạm nạp bộ **24 quy tắc 33 danh mục BMNN**, dán văn bản để thử nghiệm nhanh, Import/Export Excel (`upsert` theo `rule_code`).
-6. **Chạy rà soát & Cài đặt:** Chạy quét trực tiếp, nút **chạy OCR cho toàn bộ PDF scan tồn đọng**, cấu hình chế độ **bỏ qua tài liệu đã quét (`strict`/`etag_check`/`off`)** & **xóa lịch sử đã quét**, bật/tắt OCR tiếng Việt, Tầng 4 hạ mức ngữ cảnh công khai, Chrome headless SPA, thông báo Email/Telegram.
+Trên giao diện dạng bảng tính có các sheet chính (hiển thị giờ Việt Nam `UTC+7` và hướng dẫn từng bước khi DB trống):
+1. **Ma trận Cổng thông tin:** Tổng quan trạng thái từng cổng qua từng đợt rà soát, lọc theo nhóm cổng (Sở/Ban/ngành, Xã/Phường, Đảng/MTTQ/Đoàn thể...), kiểm tra link chi tiết, xuất Excel ma trận.
+2. **Cảnh báo & Xử lý:** Bộ lọc nhanh 1 chạm (*Tất cả đang mở*, *Dấu mật & Cấm phổ biến*, *Chỉ tệp PDF/DOCX*, *Mức Cao*, *Nghi đã gỡ*), **xử lý hàng loạt** (*Báo nhầm / Đang xác minh / Đã gỡ*), xuất **Excel danh sách đã lọc**, báo cáo HTML/Excel đầy đủ.
+3. **Kiểm tra thủ công:** Thẻ KPI theo lý do, tìm kiếm & lọc theo cổng, **cập nhật hàng loạt** PDF scan chưa OCR và file lỗi đã khử trùng.
+4. **Danh sách cổng:** Tải file mẫu Excel ngay trong giao diện, tìm kiếm, thêm/sửa/bật/tắt, cấu hình `verify_tls`/`seed_paths`/`allowed_asset_domains`, Import/Export Excel (`upsert` theo `base_url`), xóa có bước xác nhận an toàn.
+5. **Từ khóa & Ngoại lệ:** Nút 1-chạm nạp bộ **24 quy tắc 33 danh mục BMNN**, bật/tắt & chỉnh sửa mức độ/ghi chú trực tiếp trong bảng, xóa an toàn, dán văn bản thử nghiệm nhanh (hiển thị cả ngữ cảnh Tầng 4), Import/Export Excel (`upsert` theo `rule_code`).
+6. **Chạy quét & Cài đặt:** Chạy quét trực tiếp, nút **OCR PDF scan tồn đọng**, thẻ **Sức khỏe hệ thống** (DB, OCR `vie`, Poppler, LibreOffice, Chrome), **Sao lưu `.zip` & Khôi phục `.zip`/`.db` ngay trong giao diện** (tự kiểm tra toàn vẹn & lưu `.bak`), nén dọn DB (`VACUUM`), chế độ bỏ qua tài liệu đã quét (`strict`/`etag_check`/`off`), cài đặt SMTP/Telegram gọn gàng.
 
 ## 4. Đặt lịch tự động 1 lần/tuần
 

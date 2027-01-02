@@ -172,6 +172,7 @@ from bmnn_scanner.extractors.ocr import (
     is_ocr_available,
     list_tesseract_langs,
 )
+from bmnn_scanner.extractors.office import find_doc_converter
 
 __all__ = [
     "ExtractedDocument",
@@ -182,6 +183,7 @@ __all__ = [
     "detect_kind",
     "extract_content",
     "find_chrome_binary",
+    "find_doc_converter",
     "find_ocr_binaries",
     "is_ocr_available",
     "list_tesseract_langs",

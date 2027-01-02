@@ -25,18 +25,37 @@ class NullOcrProvider:
 
 
 def find_ocr_binaries() -> tuple[str | None, str | None]:
-    """Locate ``tesseract`` and ``pdftoppm`` binaries across Linux/macOS/Windows."""
+    """Locate ``tesseract`` and ``pdftoppm`` binaries across Linux/macOS/Windows (including Winget installs)."""
     tess = shutil.which("tesseract")
-    if not tess and os.name == "nt":
-        for cand in (
-            r"C:\Program Files\Tesseract-OCR\tesseract.exe",
-            r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
-        ):
-            if Path(cand).is_file():
-                tess = cand
-                break
-
     pdftoppm = shutil.which("pdftoppm")
+    if os.name == "nt" and (not tess or not pdftoppm):
+        local_app_env = os.environ.get("LOCALAPPDATA", "").strip()
+        local_app = Path(local_app_env) if local_app_env else None
+        if not tess:
+            candidates = [
+                Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe"),
+                Path(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe"),
+            ]
+            if local_app is not None:
+                candidates.append(local_app / "Programs" / "Tesseract-OCR" / "tesseract.exe")
+            for cand in candidates:
+                if cand.is_file():
+                    tess = str(cand)
+                    break
+        if not pdftoppm:
+            poppler_globs = [
+                (Path(r"C:\Program Files"), "poppler*/**/pdftoppm.exe"),
+                (Path(r"C:\ProgramData\chocolatey\lib"), "poppler*/**/pdftoppm.exe"),
+                (Path(r"C:\poppler"), "**/pdftoppm.exe"),
+            ]
+            if local_app is not None:
+                poppler_globs.append((local_app / "Microsoft" / "WinGet" / "Packages", "*Poppler*/**/pdftoppm.exe"))
+            for root, pattern in poppler_globs:
+                if root.is_dir():
+                    found = sorted(root.glob(pattern))
+                    if found:
+                        pdftoppm = str(found[-1])
+                        break
     return tess, pdftoppm
 
 

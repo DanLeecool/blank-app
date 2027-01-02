@@ -100,10 +100,24 @@ def extract_docx(content: bytes, source_type: str = "docx", sub_path: str = "") 
         )
 
 
+def find_doc_converter() -> tuple[str | None, str | None]:
+    """Locate LibreOffice (soffice) or antiword binaries across Linux/macOS/Windows."""
+    soffice = shutil.which("soffice") or shutil.which("libreoffice")
+    if not soffice and os.name == "nt":
+        for cand in (
+            r"C:\Program Files\LibreOffice\program\soffice.exe",
+            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        ):
+            if Path(cand).is_file():
+                soffice = cand
+                break
+    antiword = shutil.which("antiword") if os.name != "nt" else None
+    return soffice, antiword
+
+
 def extract_doc(content: bytes, source_type: str = "doc", sub_path: str = "") -> ExtractedDocument:
     """Convert legacy .doc via LibreOffice headless or antiword inside a self-cleaning temp dir."""
-    soffice = shutil.which("soffice") or shutil.which("libreoffice")
-    antiword = shutil.which("antiword") if os.name != "nt" else None
+    soffice, antiword = find_doc_converter()
     if not soffice and not antiword:
         return ExtractedDocument(
             text="",

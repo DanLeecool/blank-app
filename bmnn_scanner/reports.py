@@ -550,3 +550,68 @@ def export_matrix_excel(
     wb.close()
     return path
 
+
+def export_findings_excel(
+    findings: list[dict[str, Any]],
+    path: Path,
+    store_snippets: bool = True,
+) -> Path:
+    """Export an arbitrary filtered list of findings to a formula-safe Excel file with hyperlinks."""
+    from openpyxl.styles import Alignment
+    from openpyxl.utils import get_column_letter
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Canh_bao_loc"
+    headers = [
+        "ID", "Mức độ", "Trạng thái", "Nghi đã gỡ", "Tên cổng", "Loại nguồn",
+        "Mã quy tắc", "Từ khóa", "Số lần khớp", "Link bài / tệp", "Trang chứa file",
+        "Tiêu đề", "Ngữ cảnh ngắn", "Ghi chú xử lý", "Đợt quét", "Thời điểm phát hiện",
+    ]
+    _style_header(ws, headers)
+    for row_idx, f in enumerate(findings, start=2):
+        url = str(f.get("url", ""))
+        parent = str(f.get("parent_page_url", ""))
+        snippet = f.get("snippet", "") if store_snippets else ""
+        ws.append(
+            [
+                f.get("id", ""),
+                _SEVERITY_LABELS.get(f.get("severity", ""), f.get("severity", "")),
+                _STATUS_LABELS.get(f.get("status", ""), f.get("status", "")),
+                "Chờ xác nhận" if f.get("removed_detected_at") else "",
+                _safe_excel_value(f.get("portal_name", "")),
+                _safe_excel_value(f.get("source_type", "")),
+                _safe_excel_value(f.get("rule_code", "")),
+                _safe_excel_value(f.get("keyword_label", "")),
+                f.get("match_count", 0),
+                _safe_excel_value(url),
+                _safe_excel_value(parent),
+                _safe_excel_value(f.get("page_title", "")),
+                _safe_excel_value(snippet),
+                _safe_excel_value(f.get("reviewer_note", "")),
+                f.get("scan_run_id") or "",
+                _safe_excel_value(f.get("detected_at", "")),
+            ]
+        )
+        if _is_safe_hyperlink(url):
+            ws.cell(row=row_idx, column=10).hyperlink = url
+        if _is_safe_hyperlink(parent):
+            ws.cell(row=row_idx, column=11).hyperlink = parent
+        fill = _SEVERITY_FILLS.get(f.get("severity", ""))
+        if fill:
+            ws.cell(row=row_idx, column=2).fill = fill
+
+    ws.freeze_panes = "C2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{max(1, len(findings) + 1)}"
+    widths = [7, 12, 15, 13, 24, 10, 10, 26, 10, 42, 32, 28, 44, 24, 10, 20]
+    for idx, w in enumerate(widths, start=1):
+        ws.column_dimensions[get_column_letter(idx)].width = w
+    for c_idx in range(1, len(headers) + 1):
+        ws.cell(row=1, column=c_idx).alignment = Alignment(horizontal="center", vertical="center")
+    wb.save(path)
+    wb.close()
+    return path
+
+

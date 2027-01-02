@@ -599,6 +599,13 @@ class Database:
         with self._lock, self._conn() as conn:
             conn.execute("DELETE FROM keywords WHERE id = ?", (keyword_id,))
 
+    def set_keyword_enabled(self, keyword_id: int, enabled: bool) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE keywords SET enabled = ? WHERE id = ?",
+                (int(bool(enabled)), int(keyword_id)),
+            )
+
     @staticmethod
     def _decode_exclusion(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
@@ -671,6 +678,13 @@ class Database:
     def delete_exclusion(self, exclusion_id: int) -> None:
         with self._lock, self._conn() as conn:
             conn.execute("DELETE FROM exclusions WHERE id = ?", (exclusion_id,))
+
+    def set_exclusion_enabled(self, exclusion_id: int, enabled: bool) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE exclusions SET enabled = ? WHERE id = ?",
+                (int(bool(enabled)), int(exclusion_id)),
+            )
 
     def create_scan_run(self, mode: str, force_rescan: bool, triggered_by: str, portals_total: int) -> int:
         with self._lock, self._conn() as conn:
@@ -1162,6 +1176,33 @@ class Database:
                 (status, reviewer_note, utc_now_iso(), finding_id),
             )
 
+    def update_findings_triage_bulk(
+        self,
+        finding_ids: list[int],
+        status: str,
+        reviewer_note: str | None = None,
+    ) -> int:
+        """Bulk-update status (and optional note) for a list of finding IDs in one transaction."""
+        if status not in VALID_FINDING_STATUSES:
+            raise ValueError(f"Invalid finding status: {status}")
+        ids = [int(i) for i in finding_ids]
+        if not ids:
+            return 0
+        now = utc_now_iso()
+        ph = ",".join("?" for _ in ids)
+        with self._lock, self._conn() as conn:
+            if reviewer_note is not None and reviewer_note.strip():
+                cur = conn.execute(
+                    f"UPDATE findings SET status = ?, reviewer_note = ?, updated_at = ? WHERE id IN ({ph})",
+                    [status, reviewer_note.strip(), now, *ids],
+                )
+            else:
+                cur = conn.execute(
+                    f"UPDATE findings SET status = ?, updated_at = ? WHERE id IN ({ph})",
+                    [status, now, *ids],
+                )
+            return int(cur.rowcount)
+
     def mark_finding_removed_suspected(self, finding_id: int, ts: str | None) -> None:
         with self._lock, self._conn() as conn:
             conn.execute(
@@ -1254,6 +1295,32 @@ class Database:
                 "UPDATE unparsed_items SET status = ?, reviewer_note = ? WHERE id = ?",
                 (status, reviewer_note, item_id),
             )
+
+    def update_unparsed_status_bulk(
+        self,
+        item_ids: list[int],
+        status: str,
+        reviewer_note: str | None = None,
+    ) -> int:
+        """Bulk-update status (and optional note) for manual-review items in one transaction."""
+        if status not in VALID_UNPARSED_STATUSES:
+            raise ValueError(f"Invalid unparsed status: {status}")
+        ids = [int(i) for i in item_ids]
+        if not ids:
+            return 0
+        ph = ",".join("?" for _ in ids)
+        with self._lock, self._conn() as conn:
+            if reviewer_note is not None and reviewer_note.strip():
+                cur = conn.execute(
+                    f"UPDATE unparsed_items SET status = ?, reviewer_note = ? WHERE id IN ({ph})",
+                    [status, reviewer_note.strip(), *ids],
+                )
+            else:
+                cur = conn.execute(
+                    f"UPDATE unparsed_items SET status = ? WHERE id IN ({ph})",
+                    [status, *ids],
+                )
+            return int(cur.rowcount)
 
     def has_open_unparsed(self, portal_id: int, url: str, reason: str) -> bool:
         with self._lock, self._conn() as conn:
@@ -1494,3 +1561,47 @@ class Database:
             )
 
         return runs, rows
+
+    def get_db_info(self) -> dict[str, Any]:
+        """Return database file size, WAL size, integrity status, and per-table row counts."""
+        table_names = (
+            "portals",
+            "keywords",
+            "exclusions",
+            "scan_runs",
+            "findings",
+            "seen_urls",
+            "scanned_blobs",
+            "unparsed_items",
+        )
+        size_bytes = self.db_path.stat().st_size if self.db_path.is_file() else 0
+        wal_path = self.db_path.with_name(f"{self.db_path.name}-wal")
+        wal_bytes = wal_path.stat().st_size if wal_path.is_file() else 0
+        counts: dict[str, int] = {}
+        with self._lock, self._conn() as conn:
+            chk_row = conn.execute("PRAGMA integrity_check").fetchone()
+            integrity = str(chk_row[0]) if chk_row else "unknown"
+            for tbl in table_names:
+                try:
+                    counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+                except sqlite3.OperationalError:
+                    counts[tbl] = 0
+        return {
+            "path": str(self.db_path),
+            "size_bytes": int(size_bytes),
+            "wal_bytes": int(wal_bytes),
+            "integrity": integrity,
+            "counts": counts,
+        }
+
+    def vacuum_db(self) -> int:
+        """Checkpoint WAL and compact the SQLite database file, returning the new size in bytes."""
+        with self._lock:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("VACUUM")
+            finally:
+                conn.close()
+        return int(self.db_path.stat().st_size) if self.db_path.is_file() else 0
