@@ -22,6 +22,18 @@ Công cụ chạy **nội bộ trên máy tính cá nhân** (Windows / Linux, 1 
 
 ## 1. Cài đặt
 
+### Cách nhanh (1 chạm — khuyên dùng)
+- **Windows:** Tải mã nguồn về máy (nhấn **Code → Download ZIP** trên GitHub rồi giải nén, hoặc `git clone`), sau đó:
+  1. Nhấp đúp **`scripts\install_windows.bat`** (tự tạo `.venv`, cài thư viện, khởi tạo DB và nạp sẵn bộ 24 quy tắc 33 danh mục BMNN).
+  2. Mỗi lần sử dụng, nhấp đúp **`scripts\start_windows.bat`** để mở giao diện tại `http://127.0.0.1:8501`.
+- **macOS / Linux:**
+  ```bash
+  chmod +x scripts/install_macos_linux.sh scripts/start_macos_linux.sh
+  ./scripts/install_macos_linux.sh
+  ./scripts/start_macos_linux.sh
+  ```
+
+### Cách thủ công (CLI)
 ```bash
 python3 -m venv .venv
 # Linux/macOS:
@@ -36,7 +48,8 @@ python -m bmnn_scanner seed-bmnn-rules
 
 - **Hỗ trợ OCR tiếng Việt cho PDF scan (khuyến nghị):**
   - Linux (Ubuntu/Debian): `sudo apt-get install -y tesseract-ocr tesseract-ocr-vie poppler-utils`
-  - Windows: cài **Tesseract OCR** (chọn gói ngôn ngữ `Vietnamese / vie`) và **Poppler** (`pdftoppm` trong `PATH`). Sau đó bật *"Bật OCR tiếng Việt (Tesseract)"* trong tab Cài đặt hoặc truyền cờ `--ocr`.
+  - macOS (Homebrew): `brew install tesseract tesseract-lang poppler`
+  - Windows: cài **Tesseract OCR** (`winget install --id UB-Mannheim.TesseractOCR -e`, chọn gói ngôn ngữ `Vietnamese / vie`) và **Poppler** (`winget install --id oschwartz10612.Poppler -e`). Sau đó bật *"Bật OCR tiếng Việt (Tesseract)"* trong tab Cài đặt hoặc truyền cờ `--ocr`.
 - **Hỗ trợ đọc file `.doc` cũ (tùy chọn):** Cài **LibreOffice** (`soffice`) trên Windows hoặc Linux (trên Linux có thể dùng `sudo apt-get install libreoffice` hoặc `antiword`). Nếu chưa cài, file `.doc` vẫn được ghi vào tab *Cần kiểm tra thủ công* để rà soát tay.
 - **Vị trí mạng:** Nên chạy trên máy/VPS tại Việt Nam để tránh các cổng `.gov.vn` chặn hoặc bóp băng thông IP nước ngoài.
 
