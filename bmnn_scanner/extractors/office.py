@@ -151,6 +151,7 @@ def extract_doc(content: bytes, source_type: str = "doc", sub_path: str = "") ->
                 capture_output=True,
                 text=True,
                 timeout=60,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
             )
             out_file = tmp_path / "input.docx"
             if proc.returncode == 0 and out_file.is_file():

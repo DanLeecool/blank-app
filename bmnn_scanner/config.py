@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,22 +30,67 @@ class EnvSecrets:
     telegram_bot_token: str = ""
 
 
+def is_frozen() -> bool:
+    """Return True when running inside a PyInstaller-frozen executable."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def get_bundle_dir() -> Path:
+    """Return read-only application asset directory (``sys._MEIPASS`` when frozen, repo root otherwise)."""
+    if is_frozen():
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass).resolve()
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def get_executable_dir() -> Path:
+    """Return the folder containing the frozen executable (or repo root in source mode)."""
+    if is_frozen():
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def _resolve_frozen_base_dir() -> Path:
+    exe_dir = get_executable_dir()
+    # Portable mode: portable.flag or an existing data/scanner.db right beside the .exe
+    if (exe_dir / "portable.flag").is_file() or (exe_dir / "data" / "scanner.db").is_file():
+        return exe_dir
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            return Path(local_app).resolve() / "BMNN-Scanner"
+    return Path.home() / "BMNN-Scanner"
+
+
 def get_paths(base_dir: Path | None = None) -> AppPaths:
     """Return canonical runtime paths without creating files implicitly."""
     if base_dir is None:
         env_base = os.environ.get("BMNN_BASE_DIR", "").strip()
-        root = Path(env_base).expanduser().resolve() if env_base else Path(__file__).resolve().parent.parent
+        if env_base:
+            root = Path(env_base).expanduser().resolve()
+        elif is_frozen():
+            root = _resolve_frozen_base_dir()
+        else:
+            root = Path(__file__).resolve().parent.parent
     else:
         root = Path(base_dir).expanduser().resolve()
 
     data_dir = root / "data"
+    templates_dir = root / "templates"
+    if base_dir is None and is_frozen() and not templates_dir.is_dir():
+        bundled_templates = get_bundle_dir() / "templates"
+        if bundled_templates.is_dir():
+            templates_dir = bundled_templates
+
     return AppPaths(
         base_dir=root,
         data_dir=data_dir,
         db_path=data_dir / "scanner.db",
         reports_dir=data_dir / "reports",
         lock_path=data_dir / ".scan.lock",
-        templates_dir=root / "templates",
+        templates_dir=templates_dir,
     )
 
 

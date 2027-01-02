@@ -22,7 +22,14 @@ Công cụ chạy **nội bộ trên máy tính cá nhân** (Windows / Linux, 1 
 
 ## 1. Cài đặt
 
-### Cách nhanh (1 chạm — khuyên dùng)
+### Cách dễ nhất trên Windows (Bộ cài `.exe` — không cần Python, có icon Desktop)
+1. Mở mục **Releases** trên GitHub của kho này và tải:
+   - **`Setup-BMNN-Scanner.exe`** *(khuyên dùng)* — cài đặt chuẩn (`Next → Finish`), tự tạo biểu tượng **Rà soát BMNN** ngoài màn hình Desktop và Start Menu, **tích hợp sẵn OCR tiếng Việt (Tesseract `vie` + Poppler)**, mở trong **cửa sổ ứng dụng riêng biệt** không hiện cửa sổ CMD đen, có icon ở khay hệ thống cạnh đồng hồ.
+   - Hoặc **`BMNN-Scanner-Portable-Windows.zip`** — giải nén ra bất kỳ thư mục/USB nào rồi nháy đúp `BMNN-Scanner.exe` (lưu `data\` ngay cạnh file `.exe`).
+2. Nếu Windows SmartScreen hiện cảnh báo *"Windows protected your PC"* ở lần chạy đầu (do chưa có chứng chỉ ký số thương mại), bấm **More info → Run anyway**.
+3. Dữ liệu mặc định lưu riêng tại `%LOCALAPPDATA%\BMNN-Scanner\data\` nên cập nhật/gỡ cài đặt không làm mất dữ liệu.
+
+### Cách chạy từ mã nguồn (1 chạm)
 - **Windows:** Tải mã nguồn về máy (nhấn **Code → Download ZIP** trên GitHub rồi giải nén, hoặc `git clone`), sau đó:
   1. Nhấp đúp **`scripts\install_windows.bat`** (tự tạo `.venv`, cài thư viện, khởi tạo DB và nạp sẵn bộ 24 quy tắc 33 danh mục BMNN, kiểm tra Tesseract OCR / Poppler / LibreOffice).
   2. Mỗi lần sử dụng, nhấp đúp **`scripts\start_windows.bat`** — phần mềm tự kiểm tra/sửa `.venv` nếu bạn vừa chuyển thư mục (luôn giữ nguyên dữ liệu trong `data\`), phát hiện cổng `8501` đã mở và **tự động mở trình duyệt** tại `http://127.0.0.1:8501`.

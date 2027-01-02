@@ -319,6 +319,7 @@ def test_windows_binary_detection_fallbacks_and_empty_localappdata(monkeypatch):
         }
 
     with (
+        patch("bmnn_scanner.extractors.ocr._vendor_roots", return_value=[]),
         patch("bmnn_scanner.extractors.ocr.shutil.which", return_value=None),
         patch("bmnn_scanner.extractors.office.shutil.which", return_value=None),
         patch.object(Path, "is_file", fake_is_file),

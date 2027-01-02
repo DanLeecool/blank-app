@@ -1,0 +1,216 @@
+name: Build Windows EXE Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label (e.g. 1.0.0)"
+        required: false
+        default: "1.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $v = "${{ github.ref_name }}".TrimStart("v")
+          } elseif ("${{ inputs.version }}" -ne "") {
+            $v = "${{ inputs.version }}".TrimStart("v")
+          } else {
+            $v = "1.0.0"
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Building BMNN-Scanner version $v"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            requirements.txt
+            packaging/requirements-desktop.txt
+
+      - name: Install Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r packaging/requirements-desktop.txt
+
+      - name: Run pytest suite on Windows
+        shell: pwsh
+        run: |
+          python -m pytest -v
+
+      - name: Stage Tesseract OCR + Vietnamese traineddata (vie)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install tesseract -y --no-progress
+          $tessSrc = "C:\Program Files\Tesseract-OCR"
+          if (-not (Test-Path "$tessSrc\tesseract.exe")) {
+            throw "Tesseract executable not found at $tessSrc\tesseract.exe"
+          }
+          $tessDst = "$PWD\vendor\tesseract"
+          New-Item -ItemType Directory -Force -Path "$tessDst\tessdata" | Out-Null
+          Copy-Item -Path "$tessSrc\*" -Destination $tessDst -Recurse -Force
+
+          $viePath = "$tessDst\tessdata\vie.traineddata"
+          Invoke-WebRequest -Uri "https://github.com/tesseract-ocr/tessdata_fast/raw/main/vie.traineddata" -OutFile $viePath -UseBasicParsing
+          if ((Get-Item $viePath).Length -lt 500000) {
+            throw "Downloaded vie.traineddata looks too small or corrupted."
+          }
+
+          $env:TESSDATA_PREFIX = "$tessDst\tessdata"
+          $langs = & "$tessDst\tesseract.exe" --list-langs 2>&1 | Out-String
+          Write-Host "Bundled Tesseract languages:`n$langs"
+          if ($langs -notmatch "(?m)^vie\s*$") {
+            throw "Vietnamese language 'vie' missing from bundled Tesseract!"
+          }
+
+      - name: Stage Poppler Windows (pdftoppm + DLLs)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $headers = @{ "User-Agent" = "BMNN-Scanner-CI" }
+          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/oschwartz10612/poppler-windows/releases/latest" -Headers $headers
+          $asset = $release.assets | Where-Object { $_.name -like "Release-*.zip" } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not locate Poppler Release-*.zip asset."
+          }
+          $zipPath = "$env:RUNNER_TEMP\poppler.zip"
+          $extractDir = "$env:RUNNER_TEMP\poppler_extract"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $zipPath -UseBasicParsing
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $binDir = Get-ChildItem -Path $extractDir -Recurse -Filter "pdftoppm.exe" | Select-Object -First 1
+          if (-not $binDir) {
+            throw "pdftoppm.exe not found inside Poppler archive."
+          }
+          $popDst = "$PWD\vendor\poppler"
+          New-Item -ItemType Directory -Force -Path $popDst | Out-Null
+          Copy-Item -Path "$($binDir.DirectoryName)\*" -Destination $popDst -Recurse -Force
+          Get-ChildItem -Path $extractDir -Recurse -Include "LICENSE*","COPYING*" | Select-Object -First 5 | ForEach-Object {
+            Copy-Item $_.FullName -Destination $popDst -Force
+          }
+
+          $verOut = & "$popDst\pdftoppm.exe" -v 2>&1 | Out-String
+          Write-Host "Bundled Poppler:`n$verOut"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Bundled pdftoppm.exe failed version check."
+          }
+
+      - name: Build BMNN-Scanner.exe with PyInstaller (--onedir)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pyinstaller --clean --noconfirm packaging/bmnn_scanner.spec
+          Copy-Item -Path "$PWD\vendor" -Destination "$PWD\dist\BMNN-Scanner\vendor" -Recurse -Force
+
+      - name: Run frozen EXE smoke test (Streamlit health + bundled Vietnamese red-stamp OCR)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = "$PWD\dist\BMNN-Scanner\BMNN-Scanner.exe"
+          $outJson = "$PWD\smoke_test.json"
+          $tmpBase = "$env:RUNNER_TEMP\bmnn_smoke_data"
+          New-Item -ItemType Directory -Force -Path $tmpBase | Out-Null
+          $env:BMNN_BASE_DIR = $tmpBase
+
+          $p = Start-Process -FilePath $exe -ArgumentList "--smoke-test", "--smoke-test-out", "`"$outJson`"" -Wait -PassThru
+          if (-not (Test-Path $outJson)) {
+            throw "Smoke test did not produce $outJson (exit code=$($p.ExitCode))"
+          }
+          $resText = Get-Content $outJson -Raw -Encoding UTF8
+          Write-Host "Smoke test result:`n$resText"
+          $res = $resText | ConvertFrom-Json
+          if (-not $res.ok) {
+            throw "Frozen EXE smoke test FAILED (exit=$($p.ExitCode))."
+          }
+          if ($res.tesseract_bin -notlike "*\vendor\tesseract\*") {
+            throw "Smoke test did not use bundled Tesseract: $($res.tesseract_bin)"
+          }
+          if ($res.pdftoppm_bin -notlike "*\vendor\poppler\*") {
+            throw "Smoke test did not use bundled Poppler: $($res.pdftoppm_bin)"
+          }
+
+      - name: Package Portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = "$env:RUNNER_TEMP\BMNN-Scanner-Portable"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          Copy-Item -Path "$PWD\dist\BMNN-Scanner" -Destination $stage -Recurse -Force
+          New-Item -ItemType File -Path "$stage\portable.flag" -Force | Out-Null
+          $outZip = "$PWD\dist\BMNN-Scanner-Portable-Windows.zip"
+          if (Test-Path $outZip) { Remove-Item $outZip -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $outZip -CompressionLevel Optimal
+          Write-Host "Portable ZIP size: $([math]::Round((Get-Item $outZip).Length / 1MB, 1)) MB"
+
+      - name: Build Inno Setup installer (Setup-BMNN-Scanner.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $cand = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $cand)) {
+              choco install innosetup -y --no-progress
+            }
+            $iscc = $cand
+          }
+          & $iscc "/DMyAppVersion=${{ steps.ver.outputs.version }}" "$PWD\packaging\installer.iss"
+          $setupExe = "$PWD\dist\Setup-BMNN-Scanner.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Setup-BMNN-Scanner.exe was not generated."
+          }
+          Write-Host "Installer EXE size: $([math]::Round((Get-Item $setupExe).Length / 1MB, 1)) MB"
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BMNN-Scanner-Windows-v${{ steps.ver.outputs.version }}
+          path: |
+            dist/Setup-BMNN-Scanner.exe
+            dist/BMNN-Scanner-Portable-Windows.zip
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Rà soát BMNN v${{ steps.ver.outputs.version }} (Windows)"
+          generate_release_notes: false
+          body: |
+            ### Bản cài đặt Windows đầy đủ (tích hợp sẵn OCR tiếng Việt)
+
+            - **`Setup-BMNN-Scanner.exe`** *(khuyên dùng)*: Cài đặt tiêu chuẩn (`Next → Finish`), không cần Python, tự tạo biểu tượng **Rà soát BMNN** ngoài Desktop và Start Menu.
+            - **`BMNN-Scanner-Portable-Windows.zip`**: Giải nén ra bất kỳ thư mục/USB nào rồi nháy đúp `BMNN-Scanner.exe` (lưu `data\` ngay cạnh file `.exe`).
+
+            #### Điểm nổi bật
+            - Mở trong **cửa sổ ứng dụng riêng biệt** (Edge/Chrome chế độ `--app`, không hiện cửa sổ CMD đen).
+            - Biểu tượng **khay hệ thống** cạnh đồng hồ (*Mở giao diện*, *Mở thư mục dữ liệu*, *Xem nhật ký*, *Thoát phần mềm*).
+            - Tích hợp sẵn **Tesseract OCR tiếng Việt (`vie`) + Poppler (`pdftoppm`)** để đọc PDF scan dấu đỏ ngay khi cài xong.
+            - Dữ liệu người dùng mặc định lưu tại `%LOCALAPPDATA%\BMNN-Scanner\data\` nên cập nhật/gỡ cài đặt không làm mất dữ liệu.
+
+            #### Lưu ý bảo mật & lần chạy đầu
+            - Nếu Windows SmartScreen hiện cảnh báo (*Windows protected your PC*) do chưa mua chứng chỉ ký số thương mại, nhấn **More info → Run anyway**.
+            - Bộ cài chỉ chứa mã nguồn sạch và file mẫu `templates/` (không chứa dữ liệu thật). Bạn có thể khôi phục bản sao lưu `.zip` / `scanner.db` ngay trong mục **Chạy quét & Cài đặt → C. Sao lưu, Khôi phục & Bảo trì CSDL**.
+          files: |
+            dist/Setup-BMNN-Scanner.exe
+            dist/BMNN-Scanner-Portable-Windows.zip

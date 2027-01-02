@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 from urllib.parse import urlsplit
 
 _CHROME_CANDIDATES = (
@@ -25,6 +27,17 @@ def find_chrome_binary(explicit_path: str | None = None) -> str | None:
         found = shutil.which(name)
         if found:
             return found
+    if os.name == "nt":
+        local_app_env = os.environ.get("LOCALAPPDATA", "").strip()
+        win_candidates = [
+            Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+        ]
+        if local_app_env:
+            win_candidates.append(Path(local_app_env) / "Google" / "Chrome" / "Application" / "chrome.exe")
+        for cand in win_candidates:
+            if cand.is_file():
+                return str(cand)
     return None
 
 
@@ -63,6 +76,7 @@ def render_dom_with_chrome(
                 cmd,
                 capture_output=True,
                 timeout=max(3, int(timeout_sec)),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
                 check=False,
             )
         except (OSError, subprocess.SubprocessError):

@@ -5,9 +5,12 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 try:
     from PIL import Image, ImageChops, ImageOps
@@ -24,10 +27,58 @@ class NullOcrProvider:
         return ""
 
 
+def _vendor_roots() -> list[Path]:
+    """Return candidate directories that may hold bundled ``vendor/`` binaries."""
+    roots: list[Path] = []
+    if getattr(sys, "frozen", False):
+        roots.append(Path(sys.executable).resolve().parent)
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            mp = Path(meipass).resolve()
+            if mp not in roots:
+                roots.append(mp)
+    else:
+        roots.append(Path(__file__).resolve().parent.parent.parent)
+    return roots
+
+
+def _build_tess_env(tess_bin: str | None) -> dict[str, str]:
+    """Build subprocess environment with OMP_THREAD_LIMIT=1 and sibling TESSDATA_PREFIX when present."""
+    env = dict(os.environ)
+    env["OMP_THREAD_LIMIT"] = "1"
+    if tess_bin:
+        sibling_tessdata = Path(tess_bin).resolve().parent / "tessdata"
+        if sibling_tessdata.is_dir():
+            env["TESSDATA_PREFIX"] = str(sibling_tessdata)
+    return env
+
+
 def find_ocr_binaries() -> tuple[str | None, str | None]:
-    """Locate ``tesseract`` and ``pdftoppm`` binaries across Linux/macOS/Windows (including Winget installs)."""
-    tess = shutil.which("tesseract")
-    pdftoppm = shutil.which("pdftoppm")
+    """Locate ``tesseract`` and ``pdftoppm`` binaries (bundled vendor first, then PATH/Windows installs)."""
+    tess: str | None = None
+    pdftoppm: str | None = None
+
+    tess_names = ("tesseract.exe", "tesseract") if os.name == "nt" else ("tesseract",)
+    ppm_names = ("pdftoppm.exe", "pdftoppm") if os.name == "nt" else ("pdftoppm",)
+    for root in _vendor_roots():
+        if not tess:
+            for name in tess_names:
+                cand = root / "vendor" / "tesseract" / name
+                if cand.is_file():
+                    tess = str(cand)
+                    break
+        if not pdftoppm:
+            for name in ppm_names:
+                cand = root / "vendor" / "poppler" / name
+                if cand.is_file():
+                    pdftoppm = str(cand)
+                    break
+
+    if not tess:
+        tess = shutil.which("tesseract")
+    if not pdftoppm:
+        pdftoppm = shutil.which("pdftoppm")
+
     if os.name == "nt" and (not tess or not pdftoppm):
         local_app_env = os.environ.get("LOCALAPPDATA", "").strip()
         local_app = Path(local_app_env) if local_app_env else None
@@ -70,6 +121,8 @@ def list_tesseract_langs(tesseract_bin: str | None = None) -> set[str]:
             capture_output=True,
             text=True,
             timeout=5,
+            env=_build_tess_env(tess),
+            creationflags=_NO_WINDOW,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -173,9 +226,7 @@ class TesseractOcrProvider:
         if not self._tesseract_bin or remaining_timeout <= 0.5:
             return ""
         target = _preprocess_image_for_ocr(img_path, enhance_red_stamps=self.enhance_red_stamps)
-        env = dict(os.environ)
-        # Prevent OpenMP thread thrashing when ScanRunner runs multiple portal workers concurrently.
-        env["OMP_THREAD_LIMIT"] = "1"
+        env = _build_tess_env(self._tesseract_bin)
         try:
             proc = subprocess.run(
                 [
@@ -190,6 +241,7 @@ class TesseractOcrProvider:
                 capture_output=True,
                 timeout=max(1.0, remaining_timeout),
                 env=env,
+                creationflags=_NO_WINDOW,
                 check=False,
             )
             if proc.returncode != 0:
@@ -234,6 +286,7 @@ class TesseractOcrProvider:
                         ],
                         capture_output=True,
                         timeout=max(1.0, min(rem, 15.0)),
+                        creationflags=_NO_WINDOW,
                         check=False,
                     )
                     if proc.returncode != 0:
@@ -300,6 +353,7 @@ class TesseractOcrProvider:
                         ],
                         capture_output=True,
                         timeout=max(2.0, min(rem, 25.0)),
+                        creationflags=_NO_WINDOW,
                         check=False,
                     )
                     if proc.returncode != 0:
